@@ -155,10 +155,13 @@ type InvoiceResult struct {
 	// NextPaymentAttempt is when it tries again, zero when it won't.
 	AttemptCount       int64
 	NextPaymentAttempt time.Time
-	Subtotal           int64
-	Discount           int64
-	Tax                int64
-	Total              int64
+	// Subtotal is the sum of the lines before discounts and tax. Stripe's
+	// own subtotal has the lines' discounts already taken off, so taking
+	// Discount from it would count them twice.
+	Subtotal int64
+	Discount int64
+	Tax      int64
+	Total    int64
 	// StartingBalance is the customer's balance carried onto the invoice:
 	// positive for what they owe, negative for credit.
 	StartingBalance int64
@@ -545,6 +548,12 @@ func (c *Client) invoiceResult(ctx context.Context, inv *stripego.Invoice) (*Inv
 			lr.Tax += t.Amount
 		}
 		res.Lines = append(res.Lines, lr)
+	}
+	if len(res.Lines) > 0 {
+		res.Subtotal = 0
+		for _, l := range res.Lines {
+			res.Subtotal += l.Amount
+		}
 	}
 	return res, nil
 }

@@ -40,7 +40,7 @@ type fakeRequest struct {
 	idempotency  string
 }
 
-const previewResponse = `{"id":"upcoming_in_1","object":"invoice","status":"draft","subtotal":63000,"total":61515,
+const previewResponse = `{"id":"upcoming_in_1","object":"invoice","status":"draft","subtotal":58050,"total":61515,
   "starting_balance":23,"amount_due":61538,"total_taxes":[{"amount":3465}],"total_discount_amounts":[{"amount":4950}],
   "lines":{"object":"list","has_more":false,"data":[
     {"id":"il_1","object":"line_item","amount":49500,"metadata":{"datum_line_key":"rack"},
@@ -550,5 +550,25 @@ func TestEnsureDraftInvoice_RefusesALineRoundingWouldChange(t *testing.T) {
 	}
 	if len(f.requests) != 0 {
 		t.Errorf("nothing should reach Stripe, got %d requests", len(f.requests))
+	}
+}
+
+func TestEnsureDraftInvoice_SubtotalIsBeforeDiscounts(t *testing.T) {
+	f := &fakeInvoices{
+		coupons: map[string]bool{"datum-pct-10": true},
+		lines:   `{"object":"list","data":[],"has_more":false}`,
+		invoice: `{"id":"in_1","object":"invoice","status":"draft","collection_method":"charge_automatically",
+		  "subtotal":58050,"total":58050,"total_discount_amounts":[{"amount":4950}],
+		  "lines":{"object":"list","has_more":false,"data":[
+		    {"id":"il_1","object":"line_item","amount":49500,"metadata":{"datum_line_key":"rack"},"discount_amounts":[{"amount":4950}]},
+		    {"id":"il_2","object":"line_item","amount":13500,"metadata":{"datum_line_key":"setup"}}]}}`,
+	}
+	res, err := newInvoicesClient(t, f).EnsureDraftInvoice(context.Background(), "in_1", rackDraft())
+	if err != nil {
+		t.Fatalf("EnsureDraftInvoice: %v", err)
+	}
+	// Stripe's 58050 has the rack line's 4950 off already.
+	if res.Subtotal != 63000 || res.Discount != 4950 {
+		t.Errorf("subtotal %d, discount %d; want 63000 before the 4950 discount", res.Subtotal, res.Discount)
 	}
 }
