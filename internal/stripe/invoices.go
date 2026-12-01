@@ -180,6 +180,9 @@ type LineResult struct {
 // PreviewInvoice asks Stripe what the invoice would be, tax included,
 // without creating anything.
 func (c *Client) PreviewInvoice(ctx context.Context, d InvoiceDraft) (*InvoiceResult, error) {
+	if err := d.checkStripePrecision(); err != nil {
+		return nil, err
+	}
 	params := &stripego.InvoiceCreatePreviewParams{
 		Customer:     stripego.String(d.CustomerID),
 		Currency:     stripego.String(strings.ToLower(d.Currency)),
@@ -239,6 +242,9 @@ func (c *Client) PreviewInvoice(ctx context.Context, d InvoiceDraft) (*InvoiceRe
 // one is added. Lines are matched by their key and content hash, kept on
 // each invoice item's metadata.
 func (c *Client) EnsureDraftInvoice(ctx context.Context, existingID string, d InvoiceDraft) (*InvoiceResult, error) {
+	if err := d.checkStripePrecision(); err != nil {
+		return nil, err
+	}
 	id := existingID
 	if id == "" {
 		found, err := c.findDraftInvoice(ctx, d)
@@ -611,6 +617,27 @@ func unixTime(sec int64) time.Time {
 // minorUnits converts an amount in the currency's major unit to cents.
 func minorUnits(amount decimal.Decimal) decimal.Decimal {
 	return amount.Shift(2)
+}
+
+// ErrLinePrecision is returned for a line whose quantity and unit price,
+// rounded to the decimal places Stripe takes, no longer come to its amount.
+var ErrLinePrecision = errors.New("the line can't be written to Stripe without changing its amount")
+
+// checkStripePrecision refuses the draft, before anything is written, when
+// rounding any line to Stripe's decimal places would change what it comes
+// to in whole cents. A huge quantity of a tiny unit price multiplies the
+// rounding of the price.
+func (d InvoiceDraft) checkStripePrecision() error {
+	for _, l := range d.Lines {
+		unit := minorUnits(l.UnitAmount)
+		want := l.Quantity.Mul(unit).Round(0)
+		q, u := stripeDecimal(l.Quantity), stripeDecimal(unit)
+		if got := q.Mul(*u).Round(0); !got.Equal(want) {
+			return fmt.Errorf("%w: line %q comes to %s cents, but %s × %s cents, to %d decimal places, comes to %s",
+				ErrLinePrecision, l.Key, want, q, u, stripeDecimalPlaces, got)
+		}
+	}
+	return nil
 }
 
 // stripeDecimalPlaces is the most decimal places Stripe takes on a decimal

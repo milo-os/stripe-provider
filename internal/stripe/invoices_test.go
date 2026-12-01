@@ -518,3 +518,37 @@ func TestEnsureDraftInvoice_RoundsUsageToStripesDecimalPlaces(t *testing.T) {
 	}
 	t.Fatal("the rack line wasn't written")
 }
+
+func precisionLossDraft() InvoiceDraft {
+	d := rackDraft()
+	d.Lines[0].DiscountPercent = decimal.Zero
+	d.Lines[0].Quantity = decimal.RequireFromString("10000000000000")
+	d.Lines[0].UnitAmount = decimal.RequireFromString("0.000000000000004")
+	return d
+}
+
+func TestPreviewInvoice_RefusesALineRoundingWouldChange(t *testing.T) {
+	f := &fakeInvoices{coupons: map[string]bool{}}
+	_, err := newInvoicesClient(t, f).PreviewInvoice(context.Background(), precisionLossDraft())
+	if !errors.Is(err, ErrLinePrecision) {
+		t.Fatalf("err = %v, want ErrLinePrecision", err)
+	}
+	if len(f.requests) != 0 {
+		t.Errorf("nothing should reach Stripe, got %d requests", len(f.requests))
+	}
+}
+
+func TestEnsureDraftInvoice_RefusesALineRoundingWouldChange(t *testing.T) {
+	f := &fakeInvoices{
+		coupons: map[string]bool{},
+		lines:   `{"object":"list","data":[],"has_more":false}`,
+		invoice: `{"id":"in_1","object":"invoice","status":"draft","collection_method":"charge_automatically"}`,
+	}
+	_, err := newInvoicesClient(t, f).EnsureDraftInvoice(context.Background(), "in_1", precisionLossDraft())
+	if !errors.Is(err, ErrLinePrecision) {
+		t.Fatalf("err = %v, want ErrLinePrecision", err)
+	}
+	if len(f.requests) != 0 {
+		t.Errorf("nothing should reach Stripe, got %d requests", len(f.requests))
+	}
+}

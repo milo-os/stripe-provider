@@ -155,7 +155,7 @@ func (r *StripeInvoiceReconciler) Reconcile(ctx context.Context, req reconcile.R
 				// Recorded so the finalizer deletes a half-made draft.
 				s.InvoiceID = result.ID
 			}
-			r.setReady(s, &inv, metav1.ConditionFalse, "StripeError", stripeinternal.ErrorMessage(err))
+			r.setReady(s, &inv, metav1.ConditionFalse, syncErrorReason(err), stripeinternal.ErrorMessage(err))
 		})
 		return ctrl.Result{}, errors.Join(err, statusErr)
 	}
