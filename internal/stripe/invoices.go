@@ -188,7 +188,7 @@ func (c *Client) PreviewInvoice(ctx context.Context, d InvoiceDraft) (*InvoiceRe
 	for _, l := range d.Lines {
 		item := &stripego.InvoiceCreatePreviewInvoiceItemParams{
 			Description:     stripego.String(l.Description),
-			QuantityDecimal: ptrDecimal(l.Quantity),
+			QuantityDecimal: stripeDecimal(l.Quantity),
 			Period: &stripego.InvoiceCreatePreviewInvoiceItemPeriodParams{
 				Start: stripego.Int64(l.Start.Unix()),
 				End:   stripego.Int64(l.End.Unix()),
@@ -200,7 +200,7 @@ func (c *Client) PreviewInvoice(ctx context.Context, d InvoiceDraft) (*InvoiceRe
 			// preview has no invoice for it to take one from, so Stripe
 			// refuses it. A draft's items take the draft's.
 			item.Currency = stripego.String(strings.ToLower(d.Currency))
-			item.UnitAmountDecimal = ptrDecimal(minorUnits(l.UnitAmount))
+			item.UnitAmountDecimal = stripeDecimal(minorUnits(l.UnitAmount))
 			item.TaxBehavior = stripego.String("exclusive")
 			item.TaxCode = stripego.String(code)
 		} else {
@@ -208,7 +208,7 @@ func (c *Client) PreviewInvoice(ctx context.Context, d InvoiceDraft) (*InvoiceRe
 				Currency:          stripego.String(strings.ToLower(d.Currency)),
 				Product:           stripego.String(l.ProductID),
 				TaxBehavior:       stripego.String("exclusive"),
-				UnitAmountDecimal: ptrDecimal(minorUnits(l.UnitAmount)),
+				UnitAmountDecimal: stripeDecimal(minorUnits(l.UnitAmount)),
 			}
 		}
 		if l.DiscountPercent.IsPositive() {
@@ -351,7 +351,7 @@ func (c *Client) syncLines(ctx context.Context, id string, d InvoiceDraft) error
 			Customer:        stripego.String(d.CustomerID),
 			Invoice:         stripego.String(id),
 			Description:     stripego.String(l.Description),
-			QuantityDecimal: ptrDecimal(l.Quantity),
+			QuantityDecimal: stripeDecimal(l.Quantity),
 			Period: &stripego.InvoiceItemCreatePeriodParams{
 				Start: stripego.Int64(l.Start.Unix()),
 				End:   stripego.Int64(l.End.Unix()),
@@ -359,7 +359,7 @@ func (c *Client) syncLines(ctx context.Context, id string, d InvoiceDraft) error
 			Metadata: lineMetadata(l),
 		}
 		if code := l.taxOverride(); code != "" {
-			item.UnitAmountDecimal = ptrDecimal(minorUnits(l.UnitAmount))
+			item.UnitAmountDecimal = stripeDecimal(minorUnits(l.UnitAmount))
 			item.TaxBehavior = stripego.String("exclusive")
 			item.TaxCode = stripego.String(code)
 		} else {
@@ -367,7 +367,7 @@ func (c *Client) syncLines(ctx context.Context, id string, d InvoiceDraft) error
 				Currency:          stripego.String(strings.ToLower(d.Currency)),
 				Product:           stripego.String(l.ProductID),
 				TaxBehavior:       stripego.String("exclusive"),
-				UnitAmountDecimal: ptrDecimal(minorUnits(l.UnitAmount)),
+				UnitAmountDecimal: stripeDecimal(minorUnits(l.UnitAmount)),
 			}
 		}
 		if l.DiscountPercent.IsPositive() {
@@ -613,4 +613,19 @@ func minorUnits(amount decimal.Decimal) decimal.Decimal {
 	return amount.Shift(2)
 }
 
-func ptrDecimal(d decimal.Decimal) *decimal.Decimal { return &d }
+// stripeDecimalPlaces is the most decimal places Stripe takes on a decimal
+// parameter such as quantity_decimal or unit_amount_decimal.
+const stripeDecimalPlaces = 12
+
+// stripeDecimal is d rounded to the decimal places Stripe takes. Metered
+// usage carries more, and Stripe refuses the whole item for it. A positive
+// value too small to survive rounding is kept at the smallest one Stripe
+// takes: a zero is left out of the request, and Stripe reads a missing
+// quantity as 1.
+func stripeDecimal(d decimal.Decimal) *decimal.Decimal {
+	r := d.Round(stripeDecimalPlaces)
+	if r.IsZero() && d.IsPositive() {
+		r = decimal.New(1, -stripeDecimalPlaces)
+	}
+	return &r
+}
