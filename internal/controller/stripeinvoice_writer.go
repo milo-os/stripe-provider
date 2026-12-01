@@ -126,7 +126,7 @@ func (r *StripeInvoiceReconciler) syncInvoice(ctx context.Context, inv *stripev1
 				// Recorded so the next attempt, and the finalizer, find it.
 				s.InvoiceID = result.ID
 			}
-			setCondition(s, inv, stripev1alpha1.StripeInvoiceConditionSynced, metav1.ConditionFalse, "StripeError", stripeinternal.ErrorMessage(err))
+			setCondition(s, inv, stripev1alpha1.StripeInvoiceConditionSynced, metav1.ConditionFalse, syncErrorReason(err), stripeinternal.ErrorMessage(err))
 		}))
 	}
 	return result, nil, r.setStatus(ctx, inv, func(s *stripev1alpha1.StripeInvoiceStatus) {
@@ -308,4 +308,14 @@ func linesHash(lines []stripev1alpha1.StripeInvoiceLine) string {
 	b, _ := json.Marshal(lines)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:8])
+}
+
+// syncErrorReason is the condition reason for a failed write of the
+// invoice: PrecisionLoss when a line was refused before reaching Stripe,
+// because its amount can't be written to Stripe's decimal places.
+func syncErrorReason(err error) string {
+	if errors.Is(err, stripeinternal.ErrLinePrecision) {
+		return "PrecisionLoss"
+	}
+	return "StripeError"
 }
