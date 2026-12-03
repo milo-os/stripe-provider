@@ -86,6 +86,11 @@ func (f *fakeInvoicer) FinalizeInvoice(_ context.Context, id string) (*stripeint
 	res.ID, res.Status, res.Number = id, "open", "DATUM-0042"
 	res.HostedInvoiceURL = "https://invoice.stripe.com/i/" + id
 	res.FinalizedAt = time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	// As Stripe does, a sent invoice is due its draft's days after it's
+	// finalized; a charged one has no due date.
+	if n := len(f.drafts); n > 0 && f.drafts[n-1].CollectionMethod == stripeinternal.CollectionSendInvoice {
+		res.DueDate = res.FinalizedAt.AddDate(0, 0, int(f.drafts[n-1].DaysUntilDue))
+	}
 	res.AmountRemaining = res.AmountDue
 	f.stored = &res
 	return &res, nil
@@ -572,7 +577,48 @@ var _ = Describe("StripeInvoice", func() {
 			Expect(stripe.drafts[2].DaysUntilDue).To(Equal(int64(45)))
 		})
 
-		It("charges an account paying by card, whatever the invoice's due days", func() {
+It("issues an invoice due on its own days, or the account's net days without them", func() {
+			readyCustomer("massive-dynamic")
+			readyProduct("rack-z9")
+			ba := &billingv1alpha1.BillingAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "massive-dynamic", Namespace: ns},
+				Spec:       billingv1alpha1.BillingAccountSpec{CurrencyCode: "USD"},
+			}
+			Expect(k8sClient.Create(ctx, ba)).To(Succeed())
+			ba.Status.PaymentArrangement = &billingv1alpha1.BillingAccountPaymentArrangement{
+				Name: "massive-dynamic-terms", Type: billingv1alpha1.BillingArrangementTypeInvoice,
+				Invoice: &billingv1alpha1.InvoiceArrangementTerms{NetDays: 30},
+			}
+			Expect(k8sClient.Status().Update(ctx, ba)).To(Succeed())
+
+			issue := func(name string, days *int32) *stripev1alpha1.StripeInvoice {
+				inv := realInvoice(name, "massive-dynamic", "rack-z9")
+				inv.Spec.DaysUntilDue = days
+				Expect(k8sClient.Create(ctx, inv)).To(Succeed())
+				_, err := reconcileInvoice(inv)
+				Expect(err).NotTo(HaveOccurred())
+				got := get(inv)
+				got.Spec.Finalize = true
+				Expect(k8sClient.Update(ctx, got)).To(Succeed())
+				_, err = reconcileInvoice(inv)
+				Expect(err).NotTo(HaveOccurred())
+				return get(inv)
+			}
+
+			// Finalized on 1 January 2027: due 15 days later, not the
+			// account's 30.
+			own := issue("issued-own-days", ptr.To(int32(15)))
+			Expect(own.Status.State).To(Equal(stripev1alpha1.StripeInvoiceStateOpen))
+			Expect(stripe.drafts[len(stripe.drafts)-1].DaysUntilDue).To(Equal(int64(15)), "the draft finalized is the one due in 15 days")
+			Expect(own.Status.DueDate).NotTo(BeNil())
+			Expect(own.Status.DueDate.UTC()).To(Equal(time.Date(2027, 1, 16, 0, 0, 0, 0, time.UTC)))
+
+			terms := issue("issued-net-days", nil)
+			Expect(terms.Status.DueDate).NotTo(BeNil())
+			Expect(terms.Status.DueDate.UTC()).To(Equal(time.Date(2027, 1, 31, 0, 0, 0, 0, time.UTC)))
+		})
+
+				It("charges an account paying by card, whatever the invoice's due days", func() {
 			readyCustomer("pied-piper")
 			readyProduct("rack-w8")
 			ba := &billingv1alpha1.BillingAccount{
