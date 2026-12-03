@@ -164,6 +164,7 @@ spec:
         servicePricing: cabling-v2
         listUnitAmount: "350.00"
         billingEntitlement: acme
+  daysUntilDue: 14            # optional; due date on payment terms, in place of net days
   finalize: false             # set true when the source issues the invoice
 status:
   invoiceId: in_...
@@ -209,6 +210,13 @@ Customer details come from the account's `StripeCustomer`. Collection method
 and days until due come from the `BillingAccount`'s payment arrangement, as
 the BillingAccount controller already reads it for the PO number and
 agreement reference. They're not repeated on the spec.
+
+The one exception is `spec.daysUntilDue` (1 to 365). An invoice that needs
+its own due date, such as one for a staff charge invoiced now with its own
+terms, sets it, and for an account on payment terms the sent invoice is due
+that many days later instead of the arrangement's net days. It's ignored for
+an account that isn't on payment terms: that invoice is charged to the
+payment method, and has no due date.
 
 ## Controllers
 
@@ -258,7 +266,8 @@ Reconciles `StripeInvoice`s with `purpose: Invoice`. On each pass:
    - `customer` from the `StripeCustomer`;
    - `auto_advance: false`, so Stripe never finalizes it on its own;
    - `pending_invoice_items_behavior: exclude`, so no stray items join it;
-   - `collection_method` and `days_until_due` from the payment arrangement;
+   - `collection_method` and `days_until_due` from the payment arrangement,
+     with `spec.daysUntilDue` in place of its net days when set;
    - `automatic_tax.enabled: true`;
    - metadata: `om_invoice_id` (for OpenMeter's invoices), `datum_stripe_invoice`
      (namespace/name), `datum_purpose`.
@@ -269,8 +278,10 @@ Reconciles `StripeInvoice`s with `purpose: Invoice`. On each pass:
    matches, is deleted; a line with no current item is created. Writing a
    changed line again, rather than updating its item, keeps one code path
    for every field. See [Writing Lines](#writing-lines). Every item is created
-   with `invoice` set to this invoice. The draft's collection method follows
-   the payment arrangement if it changed.
+   with `invoice` set to this invoice. The draft's collection method and
+   days until due follow the payment arrangement and `spec.daysUntilDue` if
+   they changed. Any change to the spec, not just its lines, writes the
+   draft again, so a new due date reaches Stripe before it's finalized.
 4. **Read back** amounts, discounts and tax per line, and totals, into
    status.
 5. **Check amounts.** See [Checking amounts](#checking-amounts). `Synced`

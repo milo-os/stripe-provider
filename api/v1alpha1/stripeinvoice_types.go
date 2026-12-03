@@ -103,6 +103,16 @@ type StripeInvoiceSpec struct {
 	// +kubebuilder:validation:Optional
 	Source *StripeInvoiceSource `json:"source,omitempty"`
 
+	// DaysUntilDue, on an Invoice, is how many days the sent invoice gives
+	// the customer to pay, in place of the account's payment-terms net
+	// days. It's ignored for an account that isn't on payment terms, whose
+	// invoice is charged to its payment method.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=365
+	DaysUntilDue *int32 `json:"daysUntilDue,omitempty"`
+
 	// Finalize, on an Invoice, finalizes it in Stripe once it's synced.
 	// Stripe then charges the default payment method, or sends the invoice
 	// for an account on payment terms. It can't be undone, and the lines

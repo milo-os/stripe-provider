@@ -91,6 +91,16 @@ spec:
                   only.
                 pattern: ^USD$
                 type: string
+              daysUntilDue:
+                description: |-
+                  DaysUntilDue, on an Invoice, is how many days the sent invoice gives
+                  the customer to pay, in place of the account's payment-terms net
+                  days. It's ignored for an account that isn't on payment terms, whose
+                  invoice is charged to its payment method.
+                format: int32
+                maximum: 365
+                minimum: 1
+                type: integer
               finalize:
                 description: |-
                   Finalize, on an Invoice, finalizes it in Stripe once it's synced.
