@@ -524,6 +524,81 @@ var _ = Describe("StripeInvoice", func() {
 			Expect(stripe.drafts[0].DaysUntilDue).To(Equal(int64(45)))
 		})
 
+		It("sends an invoice due its own days later, in place of the net days", func() {
+			readyCustomer("vandelay")
+			readyProduct("rack-w7")
+			ba := &billingv1alpha1.BillingAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "vandelay", Namespace: ns},
+				Spec:       billingv1alpha1.BillingAccountSpec{CurrencyCode: "USD"},
+			}
+			Expect(k8sClient.Create(ctx, ba)).To(Succeed())
+			ba.Status.PaymentArrangement = &billingv1alpha1.BillingAccountPaymentArrangement{
+				Name: "vandelay-terms", Type: billingv1alpha1.BillingArrangementTypeInvoice,
+				Invoice: &billingv1alpha1.InvoiceArrangementTerms{NetDays: 45},
+			}
+			Expect(k8sClient.Status().Update(ctx, ba)).To(Succeed())
+
+			inv := realInvoice("own-terms", "vandelay", "rack-w7")
+			inv.Spec.DaysUntilDue = ptr.To(int32(14))
+			Expect(k8sClient.Create(ctx, inv)).To(Succeed())
+			_, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stripe.drafts).To(HaveLen(1))
+			Expect(stripe.drafts[0].CollectionMethod).To(Equal(stripeinternal.CollectionSendInvoice))
+			Expect(stripe.drafts[0].DaysUntilDue).To(Equal(int64(14)))
+
+			// Unchanged: not written again.
+			_, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stripe.drafts).To(HaveLen(1))
+
+			// Only the due days change: the draft is written again, before
+			// anyone asks for it to be finalized.
+			got := get(inv)
+			got.Spec.DaysUntilDue = ptr.To(int32(7))
+			Expect(k8sClient.Update(ctx, got)).To(Succeed())
+			_, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stripe.drafts).To(HaveLen(2))
+			Expect(stripe.drafts[1].DaysUntilDue).To(Equal(int64(7)))
+
+			// Cleared: back to the account's net days.
+			got = get(inv)
+			got.Spec.DaysUntilDue = nil
+			Expect(k8sClient.Update(ctx, got)).To(Succeed())
+			_, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stripe.drafts).To(HaveLen(3))
+			Expect(stripe.drafts[2].DaysUntilDue).To(Equal(int64(45)))
+		})
+
+		It("charges an account paying by card, whatever the invoice's due days", func() {
+			readyCustomer("pied-piper")
+			readyProduct("rack-w8")
+			ba := &billingv1alpha1.BillingAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "pied-piper", Namespace: ns},
+				Spec:       billingv1alpha1.BillingAccountSpec{CurrencyCode: "USD"},
+			}
+			Expect(k8sClient.Create(ctx, ba)).To(Succeed())
+
+			inv := realInvoice("card", "pied-piper", "rack-w8")
+			inv.Spec.DaysUntilDue = ptr.To(int32(14))
+			Expect(k8sClient.Create(ctx, inv)).To(Succeed())
+			_, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stripe.drafts).To(HaveLen(1))
+			Expect(stripe.drafts[0].CollectionMethod).To(Equal(stripeinternal.CollectionChargeAutomatically))
+			Expect(stripe.drafts[0].DaysUntilDue).To(BeZero())
+		})
+
+		It("refuses due days outside 1 to 365", func() {
+			for _, days := range []int32{0, 366} {
+				bad := realInvoice(fmt.Sprintf("bad-days-%d", days), "acme", "rack-v1")
+				bad.Spec.DaysUntilDue = ptr.To(days)
+				Expect(apierrors.IsInvalid(k8sClient.Create(ctx, bad))).To(BeTrue(), "%d days", days)
+			}
+		})
+
 		It("doesn't finalize an invoice whose amounts differ", func() {
 			readyCustomer("oscorp")
 			readyProduct("rack-w3")

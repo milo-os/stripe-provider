@@ -189,12 +189,15 @@ func (r *StripeInvoiceReconciler) refreshInvoice(ctx context.Context, inv *strip
 }
 
 // needsSync reports whether the draft has to be written: it never has been,
-// its lines changed, or the last attempt didn't finish. Asking for it to be
-// finalized isn't a change to write.
+// its lines or the rest of its spec (such as its due days) changed, or the
+// last attempt didn't finish. Asking for it to be finalized isn't a change
+// to write.
 func needsSync(inv *stripev1alpha1.StripeInvoice) bool {
+	synced := apimeta.FindStatusCondition(inv.Status.Conditions, stripev1alpha1.StripeInvoiceConditionSynced)
 	return inv.Status.InvoiceID == "" ||
 		inv.Status.LinesHash != linesHash(inv.Spec.Lines) ||
-		!apimeta.IsStatusConditionTrue(inv.Status.Conditions, stripev1alpha1.StripeInvoiceConditionSynced)
+		synced == nil || synced.Status != metav1.ConditionTrue ||
+		synced.ObservedGeneration != inv.Generation
 }
 
 func invoiceFinalized(inv *stripev1alpha1.StripeInvoice) bool {
@@ -206,8 +209,9 @@ func invoiceFinalized(inv *stripev1alpha1.StripeInvoice) bool {
 }
 
 // setCollection has the invoice charged or sent by the account's payment
-// arrangement: sent, due its net days later, on payment terms; otherwise
-// charged to the default payment method.
+// arrangement: sent on payment terms, due the invoice's own days later when
+// it sets them, else the account's net days; otherwise charged to the
+// default payment method, and the invoice's days are ignored.
 func (r *StripeInvoiceReconciler) setCollection(ctx context.Context, inv *stripev1alpha1.StripeInvoice, draft *stripeinternal.InvoiceDraft) error {
 	var account billingv1alpha1.BillingAccount
 	key := types.NamespacedName{Namespace: inv.Namespace, Name: inv.Spec.BillingAccountRef.Name}
@@ -224,6 +228,9 @@ func (r *StripeInvoiceReconciler) setCollection(ctx context.Context, inv *stripe
 		draft.DaysUntilDue = int64(billingv1alpha1.StandardPaymentTermsNetDays)
 		if terms := account.Status.PaymentArrangement.Invoice; terms != nil && terms.NetDays > 0 {
 			draft.DaysUntilDue = int64(terms.NetDays)
+		}
+		if days := inv.Spec.DaysUntilDue; days != nil && *days > 0 {
+			draft.DaysUntilDue = int64(*days)
 		}
 	}
 	return nil

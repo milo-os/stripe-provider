@@ -330,6 +330,30 @@ func TestEnsureDraftInvoice_SendsAnInvoiceOnPaymentTerms(t *testing.T) {
 	}
 }
 
+func TestEnsureDraftInvoice_UpdatesADraftWhoseDueDaysChanged(t *testing.T) {
+	// The draft was written due in 45 days; the invoice now wants 14.
+	f := &fakeInvoices{
+		coupons: map[string]bool{"datum-pct-10": true},
+		lines:   `{"object":"list","data":[],"has_more":false}`,
+		invoice: `{"id":"in_1","object":"invoice","status":"draft","collection_method":"send_invoice","created":1796083200,"due_date":1799971200}`,
+	}
+	d := invoiceDraft()
+	d.DaysUntilDue = 14
+	if _, err := newInvoicesClient(t, f).EnsureDraftInvoice(context.Background(), "in_1", d); err != nil {
+		t.Fatalf("EnsureDraftInvoice: %v", err)
+	}
+	updates := f.find(http.MethodPost, "/v1/invoices/in_1")
+	if len(updates) != 1 {
+		t.Fatalf("want the draft updated once, got %d", len(updates))
+	}
+	if got := updates[0].form.Get("days_until_due"); got != "14" {
+		t.Errorf("days_until_due = %q, want 14", got)
+	}
+	if got := updates[0].form.Get("collection_method"); got != "send_invoice" {
+		t.Errorf("collection_method = %q, want send_invoice", got)
+	}
+}
+
 func TestEnsureDraftInvoice_RewritesChangedLinesAndRemovesOldOnes(t *testing.T) {
 	d := invoiceDraft()
 	rackHash := d.Lines[0].hash()
