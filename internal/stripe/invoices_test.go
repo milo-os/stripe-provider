@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +31,10 @@ type fakeInvoices struct {
 	lines string
 	// invoice is the draft returned by GET /v1/invoices/in_1.
 	invoice string
+	// payments are the invoice's payments listed by GET
+	// /v1/invoice_payments, newest first as Stripe lists them. Empty is an
+	// invoice with none.
+	payments string
 	// coupons are the coupon IDs that exist.
 	coupons map[string]bool
 }
@@ -104,6 +109,12 @@ func (f *fakeInvoices) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(f.invoice))
+	case r.URL.Path == "/v1/invoice_payments" && r.Method == http.MethodGet:
+		if f.payments == "" {
+			_, _ = w.Write([]byte(`{"object":"list","data":[],"has_more":false}`))
+			return
+		}
+		_, _ = w.Write([]byte(f.payments))
 	case r.URL.Path == "/v1/invoices/in_1" && r.Method == http.MethodDelete:
 		_, _ = w.Write([]byte(`{"id":"in_1","object":"invoice","deleted":true}`))
 	default:
@@ -212,7 +223,7 @@ func TestPreviewInvoice(t *testing.T) {
 	if res.StartingBalance != 23 || res.AmountDue != 61538 {
 		t.Errorf("starting balance %d, amount due %d", res.StartingBalance, res.AmountDue)
 	}
-	if len(res.Lines) != 2 || res.Lines[0] != (LineResult{Key: "rack", Amount: 49500, Discount: 4950, Tax: 3465}) ||
+	if len(res.Lines) != 2 || res.Lines[0] != (LineResult{Key: "rack", Amount: 49500, Discount: 4950, Tax: 3465, TaxCode: "txcd_20030000"}) ||
 		res.Lines[1].Key != "setup" {
 		t.Errorf("lines = %+v", res.Lines)
 	}
@@ -412,8 +423,14 @@ func TestFinalizeInvoice(t *testing.T) {
 	if len(updates) != 1 || updates[0].form.Get("automatic_tax[enabled]") != "true" {
 		t.Errorf("updates before finalizing = %v, want one turning automatic tax on", updates)
 	}
-	if len(f.requests) < 2 || f.requests[len(f.requests)-2].path != "/v1/invoices/in_1" {
+	finalize := slices.IndexFunc(f.requests, func(r fakeRequest) bool { return r.path == "/v1/invoices/in_1/finalize" })
+	if finalize < 1 || f.requests[finalize-1].path != "/v1/invoices/in_1" || f.requests[finalize-1].method != http.MethodPost {
 		t.Errorf("the tax update should come just before finalizing: %v", f.requests)
+	}
+	// The invoice is open now, so its payments are read: the one Stripe
+	// makes for it when it's finalized.
+	if finalize != len(f.requests)-2 || f.requests[len(f.requests)-1].path != "/v1/invoice_payments" {
+		t.Errorf("only reading the payments should follow finalizing: %v", f.requests)
 	}
 	if res.Status != "open" || res.Number != "DATUM-0042" || res.HostedInvoiceURL == "" || res.FinalizedAt.IsZero() {
 		t.Errorf("result = %+v", res)

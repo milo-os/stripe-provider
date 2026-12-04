@@ -49,6 +49,35 @@ type fakeInvoicer struct {
 	prefixErr  error
 }
 
+// written is res as the client returns an invoice it just wrote or
+// previewed from d: each line says which tax code it was written with.
+func written(res stripeinternal.InvoiceResult, d stripeinternal.InvoiceDraft) stripeinternal.InvoiceResult {
+	codes := map[string]string{}
+	for _, l := range d.Lines {
+		codes[l.Key] = l.TaxCode
+		if l.TaxCode == "" {
+			codes[l.Key] = l.ProductTaxCode
+		}
+	}
+	res.Lines = append([]stripeinternal.LineResult(nil), res.Lines...)
+	for i := range res.Lines {
+		res.Lines[i].TaxCode = codes[res.Lines[i].Key]
+	}
+	res.TaxCodesKnown = true
+	return res
+}
+
+// read is res as the client returns an invoice it only read: Stripe
+// doesn't say which tax code a line was written with.
+func read(res stripeinternal.InvoiceResult) stripeinternal.InvoiceResult {
+	res.Lines = append([]stripeinternal.LineResult(nil), res.Lines...)
+	for i := range res.Lines {
+		res.Lines[i].TaxCode = ""
+	}
+	res.TaxCodesKnown = false
+	return res
+}
+
 func (f *fakeInvoicer) CustomerInvoicePrefix(_ context.Context, customerID string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -82,7 +111,7 @@ func (f *fakeInvoicer) FinalizeInvoice(_ context.Context, id string) (*stripeint
 	if f.err != nil {
 		return nil, f.err
 	}
-	res := f.result
+	res := read(f.result)
 	res.ID, res.Status, res.Number = id, "open", "DATUM-0042"
 	res.HostedInvoiceURL = "https://invoice.stripe.com/i/" + id
 	res.FinalizedAt = time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -102,7 +131,7 @@ func (f *fakeInvoicer) RetrieveInvoice(_ context.Context, id string) (*stripeint
 	if f.stored == nil {
 		return nil, errors.Join(stripeinternal.ErrInvoiceMissing)
 	}
-	res := *f.stored
+	res := read(*f.stored)
 	return &res, nil
 }
 
@@ -113,7 +142,7 @@ func (f *fakeInvoicer) PreviewInvoice(_ context.Context, d stripeinternal.Invoic
 	if f.err != nil {
 		return nil, f.err
 	}
-	res := f.result
+	res := written(f.result, d)
 	return &res, nil
 }
 
@@ -124,7 +153,7 @@ func (f *fakeInvoicer) EnsureDraftInvoice(_ context.Context, _ string, d stripei
 	if f.err != nil {
 		return &stripeinternal.InvoiceResult{ID: "in_partial"}, f.err
 	}
-	res := f.result
+	res := written(f.result, d)
 	res.ID, res.Status = "in_draft", "draft"
 	f.stored = &res
 	return &res, nil
@@ -263,6 +292,7 @@ var _ = Describe("StripeInvoice", func() {
 		Expect(got.Status.InvoiceID).To(BeEmpty(), "a preview creates nothing")
 		Expect(got.Status.Lines).To(ConsistOf(stripev1alpha1.StripeInvoiceLineStatus{
 			Key: "rack", Amount: "495.00", Discount: "49.50", Tax: "0.00",
+			TaxCode: stripeinternal.NontaxableTaxCode,
 		}))
 		Expect(got.Status.ExpiresAt).NotTo(BeNil())
 		Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, stripev1alpha1.StripeInvoiceConditionReady)).To(BeTrue())
@@ -709,6 +739,234 @@ It("issues an invoice due on its own days, or the account's net days without the
 			Expect(err).NotTo(HaveOccurred())
 			Expect(get(gone).Status.State).To(Equal(stripev1alpha1.StripeInvoiceStateDeleted))
 			Expect(condition(gone, stripev1alpha1.StripeInvoiceConditionSynced).Reason).To(Equal("Deleted"))
+		})
+
+		It("records each payment, and how it was made", func() {
+			readyCustomer("weyland")
+			readyProduct("rack-p1")
+			inv := realInvoice("paying", "weyland", "rack-p1")
+			inv.Spec.Finalize = true
+			Expect(k8sClient.Create(ctx, inv)).To(Succeed())
+			_, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(get(inv).Status.Payments).To(BeEmpty())
+
+			// The card is declined.
+			created := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+			card := &stripeinternal.PaymentMethodResult{
+				Type: stripev1alpha1.StripeInvoicePaymentMethodCard, Brand: "visa", Last4: "4242", PaymentMethodID: "pm_visa",
+			}
+			stripe.stored.AttemptCount = 1
+			stripe.stored.Payments = []stripeinternal.PaymentResult{{
+				ID: "inpay_card", Status: stripev1alpha1.StripeInvoicePaymentStatusFailed, Amount: 44573,
+				Time: created.Add(time.Hour), Method: card, FailureReason: billingv1alpha1.DeclineReasonInsufficientFunds,
+			}}
+			_, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(get(inv).Status.Payments).To(BeComparableTo([]stripev1alpha1.StripeInvoicePayment{{
+				ID: "inpay_card", Status: stripev1alpha1.StripeInvoicePaymentStatusFailed, Amount: "445.73",
+				Time: metav1.NewTime(created.Add(time.Hour)), FailureReason: "InsufficientFunds",
+				Method: &stripev1alpha1.StripeInvoicePaymentMethod{
+					Type: stripev1alpha1.StripeInvoicePaymentMethodCard, Brand: "visa", Last4: "4242", StripePaymentMethodID: "pm_visa",
+				},
+			}}))
+
+			// The customer wires part of it, which staff record; the rest is
+			// then charged to the card.
+			wired := created.Add(48 * time.Hour)
+			paid := created.Add(72 * time.Hour)
+			stripe.stored.Status, stripe.stored.PaidAt = "paid", paid
+			stripe.stored.AmountPaid, stripe.stored.AmountRemaining = 44573, 0
+			stripe.stored.Payments = []stripeinternal.PaymentResult{
+				{ID: "inpay_card", Status: stripev1alpha1.StripeInvoicePaymentStatusSucceeded, Amount: 24573, Time: paid, Method: card},
+				{
+					ID: "inpay_wire", Status: stripev1alpha1.StripeInvoicePaymentStatusSucceeded, Amount: 20000, Time: wired,
+					Method: &stripeinternal.PaymentMethodResult{Type: stripev1alpha1.StripeInvoicePaymentMethodOutOfBand},
+				},
+			}
+			_, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			got := get(inv)
+			Expect(got.Status.State).To(Equal(stripev1alpha1.StripeInvoiceStatePaid))
+			Expect(got.Status.AmountPaid).To(Equal("445.73"))
+			Expect(got.Status.Payments).To(BeComparableTo([]stripev1alpha1.StripeInvoicePayment{
+				{
+					ID: "inpay_card", Status: stripev1alpha1.StripeInvoicePaymentStatusSucceeded, Amount: "245.73",
+					Time: metav1.NewTime(paid),
+					Method: &stripev1alpha1.StripeInvoicePaymentMethod{
+						Type: stripev1alpha1.StripeInvoicePaymentMethodCard, Brand: "visa", Last4: "4242", StripePaymentMethodID: "pm_visa",
+					},
+				},
+				{
+					ID: "inpay_wire", Status: stripev1alpha1.StripeInvoicePaymentStatusSucceeded, Amount: "200.00",
+					Time:   metav1.NewTime(wired),
+					Method: &stripev1alpha1.StripeInvoicePaymentMethod{Type: stripev1alpha1.StripeInvoicePaymentMethodOutOfBand},
+				},
+			}), "the failure is gone from the payment that then succeeded")
+		})
+
+		It("keeps the newest payments when an invoice has more than status holds", func() {
+			start := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+			result := &stripeinternal.InvoiceResult{}
+			for i := range maxStatusPayments + 3 {
+				result.Payments = append(result.Payments, stripeinternal.PaymentResult{
+					ID: fmt.Sprintf("inpay_%02d", i), Status: stripev1alpha1.StripeInvoicePaymentStatusCanceled,
+					Amount: 100, Time: start.Add(time.Duration(i) * time.Hour),
+				})
+			}
+			got := invoicePayments(result)
+			Expect(got).To(HaveLen(maxStatusPayments))
+			Expect(got[0].ID).To(Equal("inpay_03"))
+			Expect(got[len(got)-1].ID).To(Equal(fmt.Sprintf("inpay_%02d", maxStatusPayments+2)))
+		})
+
+		It("records the tax Stripe charged, and why none was", func() {
+			readyCustomer("tessier")
+			readyProduct("rack-p2")
+			inv := realInvoice("taxed", "tessier", "rack-p2")
+			Expect(k8sClient.Create(ctx, inv)).To(Succeed())
+
+			// Sales tax is charged on the draft.
+			stripe.result.Tax, stripe.result.Total = 3341, 47891
+			stripe.result.Taxes = []stripeinternal.TaxResult{{
+				Name: "Sales Tax", Jurisdiction: "California", Country: "US", State: "CA", Rate: "7.5",
+				TaxableAmount: 44550, Amount: 3341, TaxabilityReason: "standard_rated",
+			}}
+			_, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			got := get(inv)
+			Expect(got.Status.Tax).To(Equal("33.41"))
+			Expect(got.Status.Taxes).To(Equal([]stripev1alpha1.StripeInvoiceTax{{
+				Name: "Sales Tax", Jurisdiction: "California", Country: "US", State: "CA", Rate: "7.5",
+				TaxableAmount: "445.50", Amount: "33.41", TaxabilityReason: "standard_rated",
+			}}))
+
+			// The customer turns out to be a German business, and somewhere
+			// we don't collect: Stripe works the tax out again, to nothing.
+			stripe.stored.Tax, stripe.stored.Total = 0, 44550
+			stripe.stored.Taxes = []stripeinternal.TaxResult{
+				{Name: "VAT", Jurisdiction: "Germany", Country: "DE", Rate: "0", TaxableAmount: 44550, TaxabilityReason: "reverse_charge"},
+				{Name: "Sales Tax", Jurisdiction: "Texas", Country: "US", State: "TX", Rate: "0", TaxabilityReason: "not_collecting"},
+			}
+			_, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			got = get(inv)
+			Expect(got.Status.Tax).To(Equal("0.00"))
+			Expect(got.Status.Taxes).To(Equal([]stripev1alpha1.StripeInvoiceTax{
+				{Name: "VAT", Jurisdiction: "Germany", Country: "DE", Rate: "0", TaxableAmount: "445.50", Amount: "0.00", TaxabilityReason: "reverse_charge"},
+				{Name: "Sales Tax", Jurisdiction: "Texas", Country: "US", State: "TX", Rate: "0", TaxableAmount: "0.00", Amount: "0.00", TaxabilityReason: "not_collecting"},
+			}))
+
+			// A preview says the same.
+			preview := invoice("taxed-preview", "tessier", "rack-p2", stripev1alpha1.StripeInvoicePurposePreview)
+			Expect(k8sClient.Create(ctx, preview)).To(Succeed())
+			_, err = reconcileInvoice(preview)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(get(preview).Status.Taxes).To(HaveLen(1))
+			Expect(get(preview).Status.Taxes[0].TaxabilityReason).To(Equal("standard_rated"))
+			Expect(get(preview).Status.Payments).To(BeEmpty())
+		})
+
+		It("says when an invoice was voided or marked uncollectible", func() {
+			readyCustomer("nakatomi")
+			readyProduct("rack-p3")
+			inv := realInvoice("written-off", "nakatomi", "rack-p3")
+			inv.Spec.Finalize = true
+			Expect(k8sClient.Create(ctx, inv)).To(Succeed())
+			_, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			got := get(inv)
+			Expect(got.Status.VoidedAt).To(BeNil())
+			Expect(got.Status.MarkedUncollectibleAt).To(BeNil())
+
+			uncollectible := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
+			stripe.stored.Status, stripe.stored.MarkedUncollectibleAt = "uncollectible", uncollectible
+			res, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(invoiceRefreshInterval), "an uncollectible invoice can still be paid")
+			got = get(inv)
+			Expect(got.Status.State).To(Equal(stripev1alpha1.StripeInvoiceStateUncollectible))
+			Expect(got.Status.MarkedUncollectibleAt.Time).To(BeTemporally("==", uncollectible))
+			Expect(got.Status.VoidedAt).To(BeNil())
+
+			// Staff then void it. Stripe keeps both times.
+			voided := time.Date(2027, 3, 8, 0, 0, 0, 0, time.UTC)
+			stripe.stored.Status, stripe.stored.VoidedAt = "void", voided
+			_, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			got = get(inv)
+			Expect(got.Status.State).To(Equal(stripev1alpha1.StripeInvoiceStateVoid))
+			Expect(got.Status.VoidedAt.Time).To(BeTemporally("==", voided))
+			Expect(got.Status.MarkedUncollectibleAt.Time).To(BeTemporally("==", uncollectible))
+		})
+
+		It("records the tax code each line was written with", func() {
+			readyCustomer("aperture")
+			readyProduct("rack-p4")
+			// The pricing's Product has a tax code.
+			var sp billingv1alpha1.ServicePricing
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: pricingNS, Name: "rack-p4"}, &sp)).To(Succeed())
+			var product stripev1alpha1.StripeProduct
+			productKey := client.ObjectKey{Namespace: pricingNS, Name: stripeProductName(&sp)}
+			Expect(k8sClient.Get(ctx, productKey, &product)).To(Succeed())
+			product.Status.TaxCode = "txcd_20030000"
+			Expect(k8sClient.Status().Update(ctx, &product)).To(Succeed())
+
+			// One line is taxed as its Product, one has a code of its own,
+			// and one is never taxed.
+			inv := realInvoice("coded", "aperture", "rack-p4")
+			own := *inv.Spec.Lines[0].DeepCopy()
+			own.Key, own.Tax = "own", &stripev1alpha1.StripeInvoiceLineTax{Code: "txcd_10103001"}
+			untaxed := *inv.Spec.Lines[0].DeepCopy()
+			untaxed.Key, untaxed.Tax = "untaxed", &stripev1alpha1.StripeInvoiceLineTax{Taxable: ptr.To(false)}
+			inv.Spec.Lines = append(inv.Spec.Lines, own, untaxed)
+			stripe.result.Lines = []stripeinternal.LineResult{
+				{Key: "rack", Amount: 49500}, {Key: "own", Amount: 49500}, {Key: "untaxed", Amount: 49500},
+			}
+			Expect(k8sClient.Create(ctx, inv)).To(Succeed())
+			_, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			taxCodes := func() map[string]string {
+				out := map[string]string{}
+				for _, l := range get(inv).Status.Lines {
+					out[l.Key] = l.TaxCode
+				}
+				return out
+			}
+			want := map[string]string{
+				"rack": "txcd_20030000", "own": "txcd_10103001", "untaxed": stripeinternal.NontaxableTaxCode,
+			}
+			Expect(taxCodes()).To(Equal(want))
+
+			// Finalizing and reading the invoice, which don't write its
+			// lines, keep the codes they were written with, even after the
+			// Product's has changed.
+			got := get(inv)
+			got.Spec.Finalize = true
+			Expect(k8sClient.Update(ctx, got)).To(Succeed())
+			_, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(get(inv).Status.State).To(Equal(stripev1alpha1.StripeInvoiceStateOpen))
+			Expect(taxCodes()).To(Equal(want))
+
+			Expect(k8sClient.Get(ctx, productKey, &product)).To(Succeed())
+			product.Status.TaxCode = "txcd_99999999"
+			Expect(k8sClient.Status().Update(ctx, &product)).To(Succeed())
+			_, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(taxCodes()).To(Equal(want))
+
+			// A draft's line follows its Product until then: with no code on
+			// the Product, the account's default applies and none is recorded.
+			product.Status.TaxCode = ""
+			Expect(k8sClient.Status().Update(ctx, &product)).To(Succeed())
+			stripe.result.Lines = []stripeinternal.LineResult{{Key: "rack", Amount: 49500}}
+			draft := realInvoice("coded-draft", "aperture", "rack-p4")
+			Expect(k8sClient.Create(ctx, draft)).To(Succeed())
+			_, err = reconcileInvoice(draft)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(get(draft).Status.Lines).To(HaveLen(1))
+			Expect(get(draft).Status.Lines[0].TaxCode).To(BeEmpty())
 		})
 
 		It("lets an invoice's lines change until it's finalized", func() {

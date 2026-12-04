@@ -176,16 +176,38 @@ status:
       amount: "1200.00"
       discount: "120.00"
       tax: "86.40"
+      taxCode: txcd_...       # the code the line was written with; empty for the account's default
   subtotal: "1200.00"
   discount: "120.00"
   tax: "86.40"
+  taxes:                      # tax, split by what Stripe Tax charged
+    - name: Sales Tax
+      jurisdiction: California
+      country: US
+      state: CA
+      rate: "8"               # percent
+      taxableAmount: "1080.00"
+      amount: "86.40"
+      taxabilityReason: standard_rated  # Stripe's own word
   total: "1166.40"
   hostedInvoiceUrl: ""        # set at finalization
   finalizedAt: null
   dueDate: null               # for an invoice that's sent
   paidAt: null
+  voidedAt: null
+  markedUncollectibleAt: null
   amountPaid: "0.00"
   amountRemaining: "0.00"
+  payments:                   # one per Stripe invoice payment, oldest first
+    - id: inpay_...
+      status: Succeeded       # Succeeded | Failed | Pending | Canceled
+      amount: "1166.40"
+      time: 2027-01-02T00:00:00Z
+      method:
+        type: Card            # Card | BankAccount | BankTransfer | OutOfBand | Other
+        brand: visa
+        last4: "4242"
+        stripePaymentMethodId: pm_...
   linesHash: 3f9a...          # the spec lines last written
   dashboardUrl: https://dashboard.stripe.com/invoices/in_...
   conditions: [Synced, Finalized, AmountsMatch, PaymentFailed]
@@ -205,6 +227,47 @@ Rules, enforced by CEL:
   finalized invoice.
 - `finalize` is only allowed for `purpose: Invoice`.
 - Up to 250 lines, Stripe's limit per invoice.
+
+#### Payments, taxes and tax codes in status
+
+openmeter-provider projects these into billing's `Invoice`, for the staff
+portal's ledger and invoice detail (billing's
+[Invoice Detail and the Account Ledger](https://github.com/milo-os/billing/blob/main/docs/enhancements/invoice-detail-and-ledger.md)).
+Refunds, credit notes and disputes aren't here.
+
+`status.payments` has one entry per Stripe invoice payment, at most the
+newest 50, oldest first. Only an `Invoice` that's been finalized has any.
+
+| Field | From Stripe |
+|---|---|
+| `id` | The invoice payment's ID (`inpay_...`). It keys the list. |
+| `status` | `paid` is `Succeeded` and `canceled` is `Canceled`. An `open` payment is `Failed` when its PaymentIntent is back to `requires_payment_method` after a failed attempt, and `Pending` otherwise. |
+| `amount` | `amount_paid` for a `Succeeded` payment, else `amount_requested`. |
+| `time` | When it reached its status: `paid_at`, `canceled_at`, or the failed charge's time. The payment's `created` when Stripe has nothing better. |
+| `method` | `Card` or `BankAccount` (a US bank account) with brand, last four and bank name, from the charge's payment method details. `BankTransfer` is a payment from the customer's cash balance, which a bank transfer they sent funds. `OutOfBand` is a payment record: one made outside Stripe and recorded on the invoice. Anything else is `Other`. Unset on a payment nothing has been tried on. |
+| `failureReason` | On a `Failed` payment: `Declined`, `InsufficientFunds`, `ExpiredCard`, `AuthenticationRequired` or `ProcessingError`, by the mapping payment method setup uses. Stripe's codes aren't kept. |
+
+Stripe retries a failed charge on the same PaymentIntent, so the same
+invoice payment. A charge that fails and later succeeds is one entry that
+goes from `Failed` to `Succeeded`, not two. Two entries mean two payments:
+a part payment, or one made another way after the first failed.
+
+`status.taxes` has one entry per tax Stripe Tax reports on the invoice
+(`total_taxes`), at most 50, for previews too. `name`, `jurisdiction`,
+`country`, `state` and `rate` are the tax rate's. `rate` is the percentage
+Stripe applied, so `"0"` on a tax that wasn't charged, whatever the
+jurisdiction's own rate is. `taxabilityReason` is Stripe's word for why the
+amount is what it is, such as `standard_rated`, `reverse_charge`,
+`not_collecting` or `customer_exempt`: an invoice with no tax still lists
+the tax that wasn't charged and the reason. The consumer maps it to its own
+reasons.
+
+`status.lines[].taxCode` is the tax code the line was written with: its
+own, else its Product's, and empty when neither has one, so the account's
+default applied. Stripe doesn't return a line's tax code, so it's recorded
+when the lines are written, and kept from then on: a finalized invoice
+keeps the codes of its last write, even after its Product's code changes.
+An invoice finalized before this was recorded has none.
 
 Customer details come from the account's `StripeCustomer`. Collection method
 and days until due come from the `BillingAccount`'s payment arrangement, as
@@ -282,8 +345,9 @@ Reconciles `StripeInvoice`s with `purpose: Invoice`. On each pass:
    days until due follow the payment arrangement and `spec.daysUntilDue` if
    they changed. Any change to the spec, not just its lines, writes the
    draft again, so a new due date reaches Stripe before it's finalized.
-4. **Read back** amounts, discounts and tax per line, and totals, into
-   status.
+4. **Read back** amounts, discounts and tax per line, totals, and the tax
+   broken down by what Stripe charged, into status, with the tax code each
+   line was written with.
 5. **Check amounts.** See [Checking amounts](#checking-amounts). `Synced`
    becomes True only when they match.
 6. **Finalize** when `spec.finalize` is true. The draft is updated with
@@ -298,10 +362,16 @@ Reconciles `StripeInvoice`s with `purpose: Invoice`. On each pass:
    `hostedInvoiceUrl` and `Finalized=True`. Stripe then charges the default
    payment method or sends the invoice, by its collection method.
 7. **Read its state** from Stripe on every pass, and every six hours until
-   it's paid or void: state, number, amounts, due and paid dates, and
-   `PaymentFailed` while Stripe's attempts to charge it are failing. A draft
-   someone deleted in Stripe becomes `state: Deleted` and isn't written
-   again.
+   it's paid or void: state, number, amounts, taxes, due, paid, voided and
+   uncollectible dates, its payments, and `PaymentFailed` while Stripe's
+   attempts to charge it are failing. A draft someone deleted in Stripe
+   becomes `state: Deleted` and isn't written again.
+
+   Reading a draft is one Stripe call, the invoice with its tax rates
+   expanded. Reading a finalized invoice is two: the second lists its
+   invoice payments, each with its PaymentIntent, last charge and payment
+   method, or its payment record, expanded, so no payment needs a call of
+   its own. An invoice with more than ten lines also has its lines listed.
 
 A `StripeInvoice` deleted before finalization deletes its Stripe draft
 (finalizer). One deleted after finalization leaves the Stripe invoice alone:
@@ -352,10 +422,10 @@ That needs no `StripeInvoice`. For invoices it writes itself, it adds:
 | Event | Effect |
 |---|---|
 | `invoice.finalized` | `state: Open`, number and URLs |
-| `invoice.paid` | `state: Paid` |
-| `invoice.payment_failed` | Condition `PaymentFailed`, with Stripe's reason |
-| `invoice.voided` | `state: Void` |
-| `invoice.marked_uncollectible` | `state: Uncollectible` |
+| `invoice.paid` | `state: Paid`, `paidAt`, its payments |
+| `invoice.payment_failed` | Condition `PaymentFailed`, with Stripe's reason; the payment is `Failed` |
+| `invoice.voided` | `state: Void`, `voidedAt` |
+| `invoice.marked_uncollectible` | `state: Uncollectible`, `markedUncollectibleAt` |
 | `invoice.deleted` | `state: Deleted` |
 
 An event finds its `StripeInvoice` through `datum_stripe_invoice` (and
@@ -364,7 +434,9 @@ event's ID on its `stripe.billing.miloapis.com/refresh` annotation. The
 controller then reads the invoice from Stripe: events say that something
 changed, Stripe says what, so a late or repeated event can't set an old
 state. `invoice.payment_succeeded`, `invoice.updated` and `invoice.sent` do
-the same. Events for invoices without our metadata (staff-created ones) and
+the same. A part payment leaves the invoice open, so `invoice.paid` doesn't
+say it: `invoice.updated` does, when the invoice's amount paid changes.
+Events for invoices without our metadata (staff-created ones) and
 for preview drafts are ignored. The invoice controller also refreshes state
 every six hours, so a missed event only delays a status. The webhook
 endpoint has to be subscribed to these events in each Stripe account.

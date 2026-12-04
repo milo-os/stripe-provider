@@ -236,8 +236,14 @@ func (r *StripeInvoiceReconciler) setCollection(ctx context.Context, inv *stripe
 	return nil
 }
 
-// applyAmounts copies Stripe's amounts into status.
+// applyAmounts copies Stripe's amounts into status. Stripe doesn't return
+// the tax code a line was written with, so a result that was only read
+// leaves each line the code recorded when it was last written.
 func applyAmounts(s *stripev1alpha1.StripeInvoiceStatus, result *stripeinternal.InvoiceResult) {
+	taxCodes := map[string]string{}
+	for _, l := range s.Lines {
+		taxCodes[l.Key] = l.TaxCode
+	}
 	s.Subtotal = majorUnits(result.Subtotal)
 	s.Discount = majorUnits(result.Discount)
 	s.Tax = majorUnits(result.Tax)
@@ -246,13 +252,66 @@ func applyAmounts(s *stripev1alpha1.StripeInvoiceStatus, result *stripeinternal.
 	s.AmountDue = majorUnits(result.AmountDue)
 	s.AmountPaid = majorUnits(result.AmountPaid)
 	s.AmountRemaining = majorUnits(result.AmountRemaining)
+	s.Taxes = invoiceTaxes(result)
 	s.Lines = nil
 	for _, l := range result.Lines {
+		taxCode := l.TaxCode
+		if !result.TaxCodesKnown {
+			taxCode = taxCodes[l.Key]
+		}
 		s.Lines = append(s.Lines, stripev1alpha1.StripeInvoiceLineStatus{
 			Key: l.Key, InvoiceItemID: l.InvoiceItemID,
 			Amount: majorUnits(l.Amount), Discount: majorUnits(l.Discount), Tax: majorUnits(l.Tax),
+			TaxCode: taxCode,
 		})
 	}
+}
+
+const (
+	// maxStatusTaxes and maxStatusPayments are the most taxes and payments
+	// status holds, as its schema allows.
+	maxStatusTaxes    = 50
+	maxStatusPayments = 50
+)
+
+// invoiceTaxes is Stripe's breakdown of the invoice's tax, for status.
+func invoiceTaxes(result *stripeinternal.InvoiceResult) []stripev1alpha1.StripeInvoiceTax {
+	var out []stripev1alpha1.StripeInvoiceTax
+	for _, t := range result.Taxes {
+		if len(out) == maxStatusTaxes {
+			break
+		}
+		out = append(out, stripev1alpha1.StripeInvoiceTax{
+			Name: t.Name, Jurisdiction: t.Jurisdiction, Country: t.Country, State: t.State,
+			Rate: t.Rate, TaxableAmount: majorUnits(t.TaxableAmount), Amount: majorUnits(t.Amount),
+			TaxabilityReason: t.TaxabilityReason,
+		})
+	}
+	return out
+}
+
+// invoicePayments is the invoice's payments, oldest first, for status. An
+// invoice with more than status holds keeps its newest.
+func invoicePayments(result *stripeinternal.InvoiceResult) []stripev1alpha1.StripeInvoicePayment {
+	payments := result.Payments
+	if len(payments) > maxStatusPayments {
+		payments = payments[len(payments)-maxStatusPayments:]
+	}
+	var out []stripev1alpha1.StripeInvoicePayment
+	for _, p := range payments {
+		payment := stripev1alpha1.StripeInvoicePayment{
+			ID: p.ID, Status: p.Status, Amount: majorUnits(p.Amount), Time: metav1.NewTime(p.Time),
+			FailureReason: string(p.FailureReason),
+		}
+		if m := p.Method; m != nil {
+			payment.Method = &stripev1alpha1.StripeInvoicePaymentMethod{
+				Type: m.Type, Brand: m.Brand, Last4: m.Last4, BankName: m.BankName,
+				StripePaymentMethodID: m.PaymentMethodID,
+			}
+		}
+		out = append(out, payment)
+	}
+	return out
 }
 
 // applyInvoiceState copies where the invoice stands in Stripe into status.
@@ -263,6 +322,9 @@ func applyInvoiceState(s *stripev1alpha1.StripeInvoiceStatus, inv *stripev1alpha
 	s.FinalizedAt = metaTime(result.FinalizedAt)
 	s.PaidAt = metaTime(result.PaidAt)
 	s.DueDate = metaTime(result.DueDate)
+	s.VoidedAt = metaTime(result.VoidedAt)
+	s.MarkedUncollectibleAt = metaTime(result.MarkedUncollectibleAt)
+	s.Payments = invoicePayments(result)
 	s.AmountPaid = majorUnits(result.AmountPaid)
 	s.AmountRemaining = majorUnits(result.AmountRemaining)
 	if invoiceFinalized(&stripev1alpha1.StripeInvoice{Status: *s}) {
