@@ -126,6 +126,29 @@ func (l InvoiceLine) taxOverride() string {
 	return l.TaxCode
 }
 
+// writtenTaxCode is the tax code the line is written with: its own, else
+// its Product's, else "" for the account's default.
+func (l InvoiceLine) writtenTaxCode() string {
+	if l.TaxCode != "" {
+		return l.TaxCode
+	}
+	return l.ProductTaxCode
+}
+
+// setTaxCodes records on each of res's lines the tax code d writes it with.
+// Stripe doesn't return a line's tax code, so it's known only to whoever
+// wrote the line.
+func (d InvoiceDraft) setTaxCodes(res *InvoiceResult) {
+	codes := map[string]string{}
+	for _, l := range d.Lines {
+		codes[l.Key] = l.writtenTaxCode()
+	}
+	for i := range res.Lines {
+		res.Lines[i].TaxCode = codes[res.Lines[i].Key]
+	}
+	res.TaxCodesKnown = true
+}
+
 // ErrorMessage is err's text with any Stripe error in it cut down to
 // Stripe's own message. The full error carries a request ID and log link
 // that differ on every attempt, so a status condition holding it would
@@ -148,9 +171,11 @@ type InvoiceResult struct {
 	Number string
 	// HostedInvoiceURL is the customer's page for a finalized invoice.
 	HostedInvoiceURL string
-	// FinalizedAt, PaidAt and DueDate are zero until they apply.
-	FinalizedAt, PaidAt, DueDate time.Time
-	AmountPaid, AmountRemaining  int64
+	// FinalizedAt, PaidAt, DueDate, VoidedAt and MarkedUncollectibleAt are
+	// zero until they apply.
+	FinalizedAt, PaidAt, DueDate    time.Time
+	VoidedAt, MarkedUncollectibleAt time.Time
+	AmountPaid, AmountRemaining     int64
 	// AttemptCount is how many times Stripe has tried to charge it;
 	// NextPaymentAttempt is when it tries again, zero when it won't.
 	AttemptCount       int64
@@ -168,6 +193,34 @@ type InvoiceResult struct {
 	// AmountDue is Total with the starting balance applied.
 	AmountDue int64
 	Lines     []LineResult
+	// TaxCodesKnown is true when the lines were written, or previewed, from
+	// a draft in this call, so each line's TaxCode is what it was written
+	// with. An invoice that was only read has it false and no tax codes.
+	TaxCodesKnown bool
+	// Taxes are the taxes Stripe Tax reports on the invoice, as Stripe
+	// orders them. Their amounts add up to Tax.
+	Taxes []TaxResult
+	// Payments are the invoice's payments, oldest first. A draft and a
+	// preview have none.
+	Payments []PaymentResult
+}
+
+// TaxResult is one tax on an invoice, in minor units.
+type TaxResult struct {
+	// Name is the tax rate's display name, such as "Sales Tax" or "VAT".
+	Name string
+	// Jurisdiction is the tax rate's, such as "California".
+	Jurisdiction string
+	// Country and State are the tax rate's ISO 3166 codes.
+	Country, State string
+	// Rate is the percentage Stripe applied, as a decimal string: "" when
+	// the tax isn't a percentage or Stripe gave no rate.
+	Rate string
+	// TaxableAmount is what the rate was applied to.
+	TaxableAmount int64
+	Amount        int64
+	// TaxabilityReason is Stripe's own, such as "standard_rated".
+	TaxabilityReason string
 }
 
 // LineResult is Stripe's amounts for one line, in minor units.
@@ -178,6 +231,9 @@ type LineResult struct {
 	Amount        int64
 	Discount      int64
 	Tax           int64
+	// TaxCode is the tax code the line was written with, "" for the
+	// account's default. It's set only when InvoiceResult.TaxCodesKnown.
+	TaxCode string
 }
 
 // PreviewInvoice asks Stripe what the invoice would be, tax included,
@@ -226,11 +282,17 @@ func (c *Client) PreviewInvoice(ctx context.Context, d InvoiceDraft) (*InvoiceRe
 		}
 		params.InvoiceItems = append(params.InvoiceItems, item)
 	}
+	params.AddExpand(expandTaxRates)
 	inv, err := c.api.V1Invoices.CreatePreview(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("previewing Stripe invoice: %w", err)
 	}
-	return c.invoiceResult(ctx, inv)
+	res, err := c.invoiceResult(ctx, inv)
+	if err != nil {
+		return nil, err
+	}
+	d.setTaxCodes(res)
+	return res, nil
 }
 
 // EnsureDraftInvoice makes the draft invoice d describes, or finishes the
@@ -280,7 +342,7 @@ func (c *Client) EnsureDraftInvoice(ctx context.Context, existingID string, d In
 		id = inv.ID
 	}
 
-	inv, err := c.api.V1Invoices.Retrieve(ctx, id, &stripego.InvoiceRetrieveParams{})
+	inv, err := c.retrieveInvoice(ctx, id)
 	if isResourceMissing(err) {
 		return &InvoiceResult{ID: id}, fmt.Errorf("%w: %s", ErrInvoiceMissing, id)
 	}
@@ -297,11 +359,16 @@ func (c *Client) EnsureDraftInvoice(ctx context.Context, existingID string, d In
 		return &InvoiceResult{ID: id}, err
 	}
 
-	inv, err = c.api.V1Invoices.Retrieve(ctx, id, &stripego.InvoiceRetrieveParams{})
+	inv, err = c.retrieveInvoice(ctx, id)
 	if err != nil {
 		return &InvoiceResult{ID: id}, fmt.Errorf("retrieving Stripe draft %s: %w", id, err)
 	}
-	return c.invoiceResult(ctx, inv)
+	res, err := c.invoiceResult(ctx, inv)
+	if err != nil {
+		return nil, err
+	}
+	d.setTaxCodes(res)
+	return res, nil
 }
 
 // syncCollection sets the draft's collection method and terms to d's,
@@ -414,7 +481,7 @@ func lineInvoiceItem(line *stripego.InvoiceLineItem) string {
 // keep it from happening twice: only a draft is finalized, and Stripe
 // refuses to finalize an invoice that isn't one.
 func (c *Client) FinalizeInvoice(ctx context.Context, id string) (*InvoiceResult, error) {
-	inv, err := c.api.V1Invoices.Retrieve(ctx, id, &stripego.InvoiceRetrieveParams{})
+	inv, err := c.retrieveInvoice(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("retrieving Stripe invoice %s: %w", id, err)
 	}
@@ -428,6 +495,7 @@ func (c *Client) FinalizeInvoice(ctx context.Context, id string) (*InvoiceResult
 			return nil, fmt.Errorf("recalculating tax on Stripe invoice %s: %w", id, err)
 		}
 		params := &stripego.InvoiceFinalizeInvoiceParams{AutoAdvance: stripego.Bool(true)}
+		params.AddExpand(expandTaxRates)
 		inv, err = c.api.V1Invoices.FinalizeInvoice(ctx, id, params)
 		if err != nil {
 			return nil, fmt.Errorf("finalizing Stripe invoice %s: %w", id, err)
@@ -436,9 +504,9 @@ func (c *Client) FinalizeInvoice(ctx context.Context, id string) (*InvoiceResult
 	return c.invoiceResult(ctx, inv)
 }
 
-// RetrieveInvoice reads an invoice's state and amounts.
+// RetrieveInvoice reads an invoice's state, amounts, taxes and payments.
 func (c *Client) RetrieveInvoice(ctx context.Context, id string) (*InvoiceResult, error) {
-	inv, err := c.api.V1Invoices.Retrieve(ctx, id, &stripego.InvoiceRetrieveParams{})
+	inv, err := c.retrieveInvoice(ctx, id)
 	if isResourceMissing(err) {
 		return nil, fmt.Errorf("%w: %s", ErrInvoiceMissing, id)
 	}
@@ -446,6 +514,18 @@ func (c *Client) RetrieveInvoice(ctx context.Context, id string) (*InvoiceResult
 		return nil, fmt.Errorf("retrieving Stripe invoice %s: %w", id, err)
 	}
 	return c.invoiceResult(ctx, inv)
+}
+
+// expandTaxRates has Stripe return each of an invoice's taxes with its tax
+// rate in full, for its name, jurisdiction and percentage. Without it a tax
+// carries only the rate's ID.
+const expandTaxRates = "total_taxes.tax_rate_details.tax_rate"
+
+// retrieveInvoice reads an invoice as invoiceResult needs it.
+func (c *Client) retrieveInvoice(ctx context.Context, id string) (*stripego.Invoice, error) {
+	params := &stripego.InvoiceRetrieveParams{}
+	params.AddExpand(expandTaxRates)
+	return c.api.V1Invoices.Retrieve(ctx, id, params)
 }
 
 // ErrInvoiceMissing is returned by RetrieveInvoice for an invoice Stripe
@@ -507,7 +587,8 @@ func (c *Client) findDraftInvoice(ctx context.Context, d InvoiceDraft) (string, 
 }
 
 // invoiceResult reads Stripe's amounts. A preview holds only its first
-// lines inline, so the rest are listed.
+// lines inline, so the rest are listed. An invoice past draft has its
+// payments listed too: the one call more that a finalized invoice costs.
 func (c *Client) invoiceResult(ctx context.Context, inv *stripego.Invoice) (*InvoiceResult, error) {
 	res := &InvoiceResult{
 		ID: inv.ID, Status: string(inv.Status), Subtotal: inv.Subtotal, Total: inv.Total,
@@ -519,9 +600,11 @@ func (c *Client) invoiceResult(ctx context.Context, inv *stripego.Invoice) (*Inv
 	}
 	if t := inv.StatusTransitions; t != nil {
 		res.FinalizedAt, res.PaidAt = unixTime(t.FinalizedAt), unixTime(t.PaidAt)
+		res.VoidedAt, res.MarkedUncollectibleAt = unixTime(t.VoidedAt), unixTime(t.MarkedUncollectibleAt)
 	}
 	for _, t := range inv.TotalTaxes {
 		res.Tax += t.Amount
+		res.Taxes = append(res.Taxes, taxResult(t))
 	}
 	for _, d := range inv.TotalDiscountAmounts {
 		res.Discount += d.Amount
@@ -555,7 +638,41 @@ func (c *Client) invoiceResult(ctx context.Context, inv *stripego.Invoice) (*Inv
 			res.Subtotal += l.Amount
 		}
 	}
+	// A draft, and a preview, which Stripe also calls a draft, have no
+	// payments to list.
+	if inv.ID != "" && inv.Status != "" && inv.Status != stripego.InvoiceStatusDraft {
+		payments, err := c.invoicePayments(ctx, inv.ID)
+		if err != nil {
+			return nil, err
+		}
+		res.Payments = payments
+	}
 	return res, nil
+}
+
+// taxResult reads one of an invoice's taxes, with its tax rate's details
+// when Stripe returned the rate in full.
+func taxResult(t *stripego.InvoiceTotalTax) TaxResult {
+	res := TaxResult{Amount: t.Amount, TaxableAmount: t.TaxableAmount, TaxabilityReason: string(t.TaxabilityReason)}
+	if t.TaxRateDetails == nil || t.TaxRateDetails.TaxRate == nil || t.TaxRateDetails.TaxRate.Object == "" {
+		return res
+	}
+	rate := t.TaxRateDetails.TaxRate
+	res.Name, res.Jurisdiction, res.Country, res.State = rate.DisplayName, rate.Jurisdiction, rate.Country, rate.State
+	if rate.FlatAmount != nil || rate.RateType == stripego.TaxRateRateTypeFlatAmount {
+		return res
+	}
+	// The effective percentage is the rate Stripe Tax used: zero where
+	// nothing was charged, such as a reverse charge, though the rate's own
+	// percentage is still the statutory one. A rate Stripe Tax didn't make
+	// has no effective percentage, and the client reads that as zero too,
+	// so tax that was charged falls back to the rate's own.
+	pct := rate.EffectivePercentage
+	if pct == 0 && t.Amount != 0 {
+		pct = rate.Percentage
+	}
+	res.Rate = decimal.NewFromFloat(pct).String()
+	return res
 }
 
 // ensureCoupon returns the standing coupon for a percentage off, creating

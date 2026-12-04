@@ -323,6 +323,28 @@ type StripeInvoiceStatus struct {
 	// +kubebuilder:validation:Optional
 	AmountRemaining string `json:"amountRemaining,omitempty"`
 
+	// VoidedAt is when Stripe voided the invoice.
+	//
+	// +kubebuilder:validation:Optional
+	VoidedAt *metav1.Time `json:"voidedAt,omitempty"`
+
+	// MarkedUncollectibleAt is when the invoice was marked uncollectible.
+	//
+	// +kubebuilder:validation:Optional
+	MarkedUncollectibleAt *metav1.Time `json:"markedUncollectibleAt,omitempty"`
+
+	// Payments are the invoice's payments in Stripe, oldest first: one per
+	// Stripe invoice payment, whatever came of it. Stripe retries a failed
+	// charge as the same payment, so one that fails and later succeeds is
+	// one entry whose status changes. Only an Invoice has them. The newest
+	// 50 are kept.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=50
+	// +listType=map
+	// +listMapKey=id
+	Payments []StripeInvoicePayment `json:"payments,omitempty"`
+
 	// LinesHash is a hash of the spec lines last written to Stripe, so a
 	// change to them is seen.
 	//
@@ -351,6 +373,15 @@ type StripeInvoiceStatus struct {
 	//
 	// +kubebuilder:validation:Optional
 	Tax string `json:"tax,omitempty"`
+
+	// Taxes split Tax by what Stripe Tax charged, one per tax it reports on
+	// the invoice. A tax of zero is listed too, with why in its
+	// taxabilityReason.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=50
+	// +listType=atomic
+	Taxes []StripeInvoiceTax `json:"taxes,omitempty"`
 
 	// Total is the invoice's total: its lines after discounts, plus tax.
 	//
@@ -405,6 +436,166 @@ type StripeInvoiceLineStatus struct {
 	Discount string `json:"discount,omitempty"`
 	// Tax is the line's tax.
 	Tax string `json:"tax,omitempty"`
+	// TaxCode is the Stripe tax code the line was written with: its own,
+	// else its Product's. Empty when neither has one, so the account's
+	// default applied.
+	TaxCode string `json:"taxCode,omitempty"`
+}
+
+// StripeInvoicePaymentStatus is where one payment of an invoice stands.
+//
+// +kubebuilder:validation:Enum=Succeeded;Failed;Pending;Canceled
+type StripeInvoicePaymentStatus string
+
+const (
+	// StripeInvoicePaymentStatusSucceeded is a payment Stripe has as paid.
+	StripeInvoicePaymentStatusSucceeded StripeInvoicePaymentStatus = "Succeeded"
+	// StripeInvoicePaymentStatusFailed is an open payment whose last attempt
+	// failed. Stripe may try it again.
+	StripeInvoicePaymentStatusFailed StripeInvoicePaymentStatus = "Failed"
+	// StripeInvoicePaymentStatusPending is an open payment that hasn't been
+	// attempted, or whose attempt hasn't finished.
+	StripeInvoicePaymentStatusPending StripeInvoicePaymentStatus = "Pending"
+	// StripeInvoicePaymentStatusCanceled is a payment Stripe canceled.
+	StripeInvoicePaymentStatusCanceled StripeInvoicePaymentStatus = "Canceled"
+)
+
+// StripeInvoicePaymentMethodType is the means of one payment.
+//
+// +kubebuilder:validation:Enum=Card;BankAccount;BankTransfer;OutOfBand;Other
+type StripeInvoicePaymentMethodType string
+
+const (
+	// StripeInvoicePaymentMethodCard is a card.
+	StripeInvoicePaymentMethodCard StripeInvoicePaymentMethodType = "Card"
+	// StripeInvoicePaymentMethodBankAccount is a debit from a US bank
+	// account.
+	StripeInvoicePaymentMethodBankAccount StripeInvoicePaymentMethodType = "BankAccount"
+	// StripeInvoicePaymentMethodBankTransfer is money the customer sent to
+	// their Stripe cash balance, which paid the invoice.
+	StripeInvoicePaymentMethodBankTransfer StripeInvoicePaymentMethodType = "BankTransfer"
+	// StripeInvoicePaymentMethodOutOfBand is a payment made outside Stripe
+	// and recorded on the invoice.
+	StripeInvoicePaymentMethodOutOfBand StripeInvoicePaymentMethodType = "OutOfBand"
+	// StripeInvoicePaymentMethodOther is any other means.
+	StripeInvoicePaymentMethodOther StripeInvoicePaymentMethodType = "Other"
+)
+
+// StripeInvoicePayment is one Stripe invoice payment.
+type StripeInvoicePayment struct {
+	// ID is Stripe's invoice payment ID.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	ID string `json:"id"`
+
+	// Status is Succeeded, Failed, Pending or Canceled.
+	//
+	// +kubebuilder:validation:Required
+	Status StripeInvoicePaymentStatus `json:"status"`
+
+	// Amount is what was paid, for a Succeeded payment, and otherwise what
+	// the payment asks for.
+	//
+	// +kubebuilder:validation:Required
+	Amount string `json:"amount"`
+
+	// Time is when the payment reached its status: when it was paid or
+	// canceled, when its last attempt failed, or when it was created.
+	//
+	// +kubebuilder:validation:Required
+	Time metav1.Time `json:"time"`
+
+	// Method is how the payment was made or attempted. Unset when Stripe
+	// doesn't say, such as a payment nothing has been tried on yet.
+	//
+	// +kubebuilder:validation:Optional
+	Method *StripeInvoicePaymentMethod `json:"method,omitempty"`
+
+	// FailureReason is why a Failed payment failed, as one of billing's
+	// decline reasons. Stripe's own codes aren't kept.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Enum=Declined;InsufficientFunds;ExpiredCard;AuthenticationRequired;ProcessingError
+	FailureReason string `json:"failureReason,omitempty"`
+}
+
+// StripeInvoicePaymentMethod is how one payment was made.
+type StripeInvoicePaymentMethod struct {
+	// Type is Card, BankAccount, BankTransfer, OutOfBand or Other.
+	//
+	// +kubebuilder:validation:Required
+	Type StripeInvoicePaymentMethodType `json:"type"`
+
+	// Brand is a card's network, as Stripe names it (e.g. "visa").
+	//
+	// +kubebuilder:validation:Optional
+	Brand string `json:"brand,omitempty"`
+
+	// Last4 is the last four digits of the card or bank account.
+	//
+	// +kubebuilder:validation:Optional
+	Last4 string `json:"last4,omitempty"`
+
+	// BankName is the bank a bank account is with.
+	//
+	// +kubebuilder:validation:Optional
+	BankName string `json:"bankName,omitempty"`
+
+	// StripePaymentMethodID is the Stripe PaymentMethod that was charged,
+	// when it was one.
+	//
+	// +kubebuilder:validation:Optional
+	StripePaymentMethodID string `json:"stripePaymentMethodId,omitempty"`
+}
+
+// StripeInvoiceTax is one tax Stripe Tax reports on an invoice.
+type StripeInvoiceTax struct {
+	// Name is the tax rate's display name, such as "Sales Tax" or "VAT".
+	//
+	// +kubebuilder:validation:Optional
+	Name string `json:"name,omitempty"`
+
+	// Jurisdiction is where the tax is charged, as the invoice shows it,
+	// such as "California".
+	//
+	// +kubebuilder:validation:Optional
+	Jurisdiction string `json:"jurisdiction,omitempty"`
+
+	// Country is the jurisdiction's ISO 3166-1 alpha-2 country code.
+	//
+	// +kubebuilder:validation:Optional
+	Country string `json:"country,omitempty"`
+
+	// State is the jurisdiction's ISO 3166-2 subdivision code, without the
+	// country, such as "CA".
+	//
+	// +kubebuilder:validation:Optional
+	State string `json:"state,omitempty"`
+
+	// Rate is the percentage Stripe applied, as a decimal string (e.g.
+	// "8.25"): "0" for a tax that wasn't charged. Unset when the tax isn't
+	// a percentage.
+	//
+	// +kubebuilder:validation:Optional
+	Rate string `json:"rate,omitempty"`
+
+	// TaxableAmount is what the rate was applied to.
+	//
+	// +kubebuilder:validation:Optional
+	TaxableAmount string `json:"taxableAmount,omitempty"`
+
+	// Amount is the tax.
+	//
+	// +kubebuilder:validation:Required
+	Amount string `json:"amount"`
+
+	// TaxabilityReason is Stripe's reason for the amount, in Stripe's own
+	// words, such as "standard_rated", "reverse_charge", "not_collecting"
+	// or "customer_exempt".
+	//
+	// +kubebuilder:validation:Optional
+	TaxabilityReason string `json:"taxabilityReason,omitempty"`
 }
 
 // StripeInvoice is the Schema for the stripeinvoices API.
