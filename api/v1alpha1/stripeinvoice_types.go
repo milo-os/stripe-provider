@@ -345,6 +345,36 @@ type StripeInvoiceStatus struct {
 	// +listMapKey=id
 	Payments []StripeInvoicePayment `json:"payments,omitempty"`
 
+	// CreditNotes are the credit notes issued against the invoice, oldest
+	// first, voided ones included. The newest 50 are kept.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=50
+	// +listType=map
+	// +listMapKey=id
+	CreditNotes []StripeInvoiceCreditNote `json:"creditNotes,omitempty"`
+
+	// Refunds are the refunds of the invoice's payments, oldest first,
+	// whether or not a credit note was issued with them. A credit note
+	// settled outside Stripe is listed as a refund too, so the money that
+	// left shows. The newest 50 are kept.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=50
+	// +listType=map
+	// +listMapKey=id
+	Refunds []StripeInvoiceRefund `json:"refunds,omitempty"`
+
+	// Disputes are the disputes and inquiries the customer's bank opened
+	// against the invoice's payments, oldest first. The newest 20 are
+	// kept.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=20
+	// +listType=map
+	// +listMapKey=id
+	Disputes []StripeInvoiceDispute `json:"disputes,omitempty"`
+
 	// LinesHash is a hash of the spec lines last written to Stripe, so a
 	// change to them is seen.
 	//
@@ -518,6 +548,15 @@ type StripeInvoicePayment struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:Enum=Declined;InsufficientFunds;ExpiredCard;AuthenticationRequired;ProcessingError
 	FailureReason string `json:"failureReason,omitempty"`
+
+	// Reference is what the payer quoted with the payment, to match it to
+	// a bank statement: the reference on the bank transfer that funded a
+	// BankTransfer payment, or the reference given when an OutOfBand
+	// payment was recorded, else its description. Unset for a card or
+	// debit, or when none was given.
+	//
+	// +kubebuilder:validation:Optional
+	Reference string `json:"reference,omitempty"`
 }
 
 // StripeInvoicePaymentMethod is how one payment was made.
@@ -547,6 +586,207 @@ type StripeInvoicePaymentMethod struct {
 	//
 	// +kubebuilder:validation:Optional
 	StripePaymentMethodID string `json:"stripePaymentMethodId,omitempty"`
+}
+
+// StripeInvoiceCreditNoteStatus is where a credit note stands.
+//
+// +kubebuilder:validation:Enum=Issued;Void
+type StripeInvoiceCreditNoteStatus string
+
+const (
+	// StripeInvoiceCreditNoteStatusIssued is a credit note in effect.
+	StripeInvoiceCreditNoteStatusIssued StripeInvoiceCreditNoteStatus = "Issued"
+	// StripeInvoiceCreditNoteStatusVoid is a credit note that was voided.
+	StripeInvoiceCreditNoteStatusVoid StripeInvoiceCreditNoteStatus = "Void"
+)
+
+// StripeInvoiceCreditReason is why a credit note was issued or a refund
+// made.
+//
+// +kubebuilder:validation:Enum=Duplicate;Fraudulent;OrderChange;ProductUnsatisfactory;RequestedByCustomer;Other
+type StripeInvoiceCreditReason string
+
+const (
+	StripeInvoiceCreditReasonDuplicate             StripeInvoiceCreditReason = "Duplicate"
+	StripeInvoiceCreditReasonFraudulent            StripeInvoiceCreditReason = "Fraudulent"
+	StripeInvoiceCreditReasonOrderChange           StripeInvoiceCreditReason = "OrderChange"
+	StripeInvoiceCreditReasonProductUnsatisfactory StripeInvoiceCreditReason = "ProductUnsatisfactory"
+	StripeInvoiceCreditReasonRequestedByCustomer   StripeInvoiceCreditReason = "RequestedByCustomer"
+	// StripeInvoiceCreditReasonOther is any other reason, or none given.
+	StripeInvoiceCreditReasonOther StripeInvoiceCreditReason = "Other"
+)
+
+// StripeInvoiceCreditNote is one Stripe credit note against an invoice.
+type StripeInvoiceCreditNote struct {
+	// ID is Stripe's credit note ID.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	ID string `json:"id"`
+
+	// Number is the credit note's number, as the customer sees it.
+	//
+	// +kubebuilder:validation:Optional
+	Number string `json:"number,omitempty"`
+
+	// Status is Issued or Void.
+	//
+	// +kubebuilder:validation:Required
+	Status StripeInvoiceCreditNoteStatus `json:"status"`
+
+	// Amount is the credit note's total, tax included.
+	//
+	// +kubebuilder:validation:Required
+	Amount string `json:"amount"`
+
+	// IssuedAt is when it was created.
+	//
+	// +kubebuilder:validation:Required
+	IssuedAt metav1.Time `json:"issuedAt"`
+
+	// VoidedAt is when a Void credit note was voided.
+	//
+	// +kubebuilder:validation:Optional
+	VoidedAt *metav1.Time `json:"voidedAt,omitempty"`
+
+	// Reason is why it was issued: Other when Stripe has none.
+	//
+	// +kubebuilder:validation:Optional
+	Reason StripeInvoiceCreditReason `json:"reason,omitempty"`
+
+	// Memo is the note printed on the credit note.
+	//
+	// +kubebuilder:validation:Optional
+	Memo string `json:"memo,omitempty"`
+}
+
+// StripeInvoiceRefundStatus is where a refund stands.
+//
+// +kubebuilder:validation:Enum=Succeeded;Pending;Failed;Canceled
+type StripeInvoiceRefundStatus string
+
+const (
+	// StripeInvoiceRefundStatusSucceeded is a refund Stripe sent.
+	StripeInvoiceRefundStatusSucceeded StripeInvoiceRefundStatus = "Succeeded"
+	// StripeInvoiceRefundStatusPending is a refund on its way, or one
+	// waiting for the customer to act.
+	StripeInvoiceRefundStatusPending StripeInvoiceRefundStatus = "Pending"
+	// StripeInvoiceRefundStatusFailed is a refund the customer's bank or
+	// card turned back.
+	StripeInvoiceRefundStatusFailed StripeInvoiceRefundStatus = "Failed"
+	// StripeInvoiceRefundStatusCanceled is a refund called off before it
+	// was sent.
+	StripeInvoiceRefundStatusCanceled StripeInvoiceRefundStatus = "Canceled"
+)
+
+// StripeInvoiceRefund is money returned to the customer from one of the
+// invoice's payments.
+type StripeInvoiceRefund struct {
+	// ID is Stripe's refund ID. A credit note's amount settled outside
+	// Stripe has no refund in Stripe: its entry's ID is the credit note's,
+	// followed by "-out-of-band".
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	ID string `json:"id"`
+
+	// Status is Succeeded, Pending, Failed or Canceled.
+	//
+	// +kubebuilder:validation:Required
+	Status StripeInvoiceRefundStatus `json:"status"`
+
+	// Amount is what was returned.
+	//
+	// +kubebuilder:validation:Required
+	Amount string `json:"amount"`
+
+	// Time is when the refund was made. Stripe doesn't say when it reached
+	// its status.
+	//
+	// +kubebuilder:validation:Required
+	Time metav1.Time `json:"time"`
+
+	// PaymentID is the id, in payments, of the payment refunded. Unset for
+	// an amount settled outside Stripe.
+	//
+	// +kubebuilder:validation:Optional
+	PaymentID string `json:"paymentId,omitempty"`
+
+	// CreditNoteID is the id, in creditNotes, of the credit note that
+	// lists the refund. Unset for a refund made without one, which leaves
+	// the invoice as charged.
+	//
+	// +kubebuilder:validation:Optional
+	CreditNoteID string `json:"creditNoteId,omitempty"`
+
+	// Reason is why the money was returned: the refund's own reason, else
+	// its credit note's, else Other.
+	//
+	// +kubebuilder:validation:Optional
+	Reason StripeInvoiceCreditReason `json:"reason,omitempty"`
+}
+
+// StripeInvoiceDisputeStatus is where a dispute stands.
+//
+// +kubebuilder:validation:Enum=Inquiry;Open;Won;Lost
+type StripeInvoiceDisputeStatus string
+
+const (
+	// StripeInvoiceDisputeStatusInquiry is a question from the customer's
+	// bank before a chargeback. No money has moved.
+	StripeInvoiceDisputeStatusInquiry StripeInvoiceDisputeStatus = "Inquiry"
+	// StripeInvoiceDisputeStatusOpen is a chargeback being decided.
+	StripeInvoiceDisputeStatusOpen StripeInvoiceDisputeStatus = "Open"
+	// StripeInvoiceDisputeStatusWon is a chargeback decided for us.
+	StripeInvoiceDisputeStatusWon StripeInvoiceDisputeStatus = "Won"
+	// StripeInvoiceDisputeStatusLost is a chargeback decided for the
+	// customer.
+	StripeInvoiceDisputeStatusLost StripeInvoiceDisputeStatus = "Lost"
+)
+
+// StripeInvoiceDispute is a dispute, or an inquiry that may become one,
+// against one of the invoice's payments.
+type StripeInvoiceDispute struct {
+	// ID is Stripe's dispute ID.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	ID string `json:"id"`
+
+	// Status is Inquiry, Open, Won or Lost. An inquiry closed without a
+	// chargeback stays Inquiry, with closedAt set.
+	//
+	// +kubebuilder:validation:Required
+	Status StripeInvoiceDisputeStatus `json:"status"`
+
+	// Amount is what's disputed.
+	//
+	// +kubebuilder:validation:Required
+	Amount string `json:"amount"`
+
+	// OpenedAt is when Stripe created the dispute.
+	//
+	// +kubebuilder:validation:Required
+	OpenedAt metav1.Time `json:"openedAt"`
+
+	// ClosedAt is when the dispute was won or lost, or the inquiry closed.
+	// Stripe gives no such time: for a dispute that's won it's when the
+	// funds came back, and otherwise when this controller first read it
+	// closed, which Stripe's event makes moments after.
+	//
+	// +kubebuilder:validation:Optional
+	ClosedAt *metav1.Time `json:"closedAt,omitempty"`
+
+	// PaymentID is the id, in payments, of the disputed payment.
+	//
+	// +kubebuilder:validation:Optional
+	PaymentID string `json:"paymentId,omitempty"`
+
+	// Reason is the bank's reason, in Stripe's own words, such as
+	// "fraudulent" or "product_not_received".
+	//
+	// +kubebuilder:validation:Optional
+	Reason string `json:"reason,omitempty"`
 }
 
 // StripeInvoiceTax is one tax Stripe Tax reports on an invoice.

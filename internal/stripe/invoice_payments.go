@@ -35,6 +35,25 @@ type PaymentResult struct {
 	Method *PaymentMethodResult
 	// FailureReason is why a Failed payment failed.
 	FailureReason billingv1alpha1.DeclineReason
+	// Reference is what the payer quoted with a bank transfer, or what was
+	// given when a payment made outside Stripe was recorded.
+	Reference string
+}
+
+// paymentLink is what ties one of an invoice's payments to the Stripe
+// objects its refunds, disputes and bank transfer are found by.
+type paymentLink struct {
+	// paymentID is the invoice payment's ID.
+	paymentID string
+	// intentID, chargeID and recordID are its PaymentIntent, the charge
+	// that paid it and its payment record, where it has them.
+	intentID, chargeID, recordID string
+	// refunded and disputed say whether the charge has been refunded at
+	// all, and whether a dispute was opened on it.
+	refunded, disputed bool
+	// fromCashBalance is a paid payment taken from the customer's cash
+	// balance.
+	fromCashBalance bool
 }
 
 // PaymentMethodResult is how a payment was made.
@@ -49,8 +68,9 @@ type PaymentMethodResult struct {
 // invoicePayments lists an invoice's payments, oldest first. Each comes
 // with what it was paid by in full: its PaymentIntent with its last charge
 // and payment method, or its charge or payment record. So one call says how
-// every payment was made, and why one failed.
-func (c *Client) invoicePayments(ctx context.Context, id string) ([]PaymentResult, error) {
+// every payment was made, and why one failed. The links, one per payment in
+// the same order, are for finding what happened to each payment since.
+func (c *Client) invoicePayments(ctx context.Context, id string) ([]PaymentResult, []paymentLink, error) {
 	params := &stripego.InvoicePaymentListParams{Invoice: stripego.String(id)}
 	params.Limit = stripego.Int64(100)
 	// Four levels is as deep as Stripe expands.
@@ -61,7 +81,7 @@ func (c *Client) invoicePayments(ctx context.Context, id string) ([]PaymentResul
 	var payments []*stripego.InvoicePayment
 	for p, err := range c.api.V1InvoicePayments.List(ctx, params).All(ctx) {
 		if err != nil {
-			return nil, fmt.Errorf("listing payments of Stripe invoice %s: %w", id, err)
+			return nil, nil, fmt.Errorf("listing payments of Stripe invoice %s: %w", id, err)
 		}
 		payments = append(payments, p)
 	}
@@ -72,10 +92,117 @@ func (c *Client) invoicePayments(ctx context.Context, id string) ([]PaymentResul
 		return int(a.Created - b.Created)
 	})
 	out := make([]PaymentResult, 0, len(payments))
+	links := make([]paymentLink, 0, len(payments))
 	for _, p := range payments {
-		out = append(out, paymentResult(p))
+		res := paymentResult(p)
+		out = append(out, res)
+		links = append(links, linkPayment(p, res))
 	}
-	return out, nil
+	return out, links, nil
+}
+
+// linkPayment reads the Stripe objects behind one invoice payment.
+func linkPayment(p *stripego.InvoicePayment, res PaymentResult) paymentLink {
+	link := paymentLink{paymentID: p.ID}
+	if p.Payment == nil {
+		return link
+	}
+	charge := p.Payment.Charge
+	if intent := p.Payment.PaymentIntent; intent != nil {
+		link.intentID = intent.ID
+		if intent.LatestCharge != nil {
+			charge = intent.LatestCharge
+		}
+	}
+	if rec := p.Payment.PaymentRecord; rec != nil {
+		link.recordID = rec.ID
+	}
+	// Only a charge that took money can be refunded or disputed.
+	if charge != nil && charge.Status == stripego.ChargeStatusSucceeded {
+		link.chargeID = charge.ID
+		link.refunded = charge.AmountRefunded > 0 || charge.Refunded
+		link.disputed = charge.Disputed
+	}
+	link.fromCashBalance = res.Status == stripev1alpha1.StripeInvoicePaymentStatusSucceeded &&
+		res.Method != nil && res.Method.Type == stripev1alpha1.StripeInvoicePaymentMethodBankTransfer
+	return link
+}
+
+// maxCashBalanceTransactions is how far back a customer's cash balance is
+// read for the bank transfers behind an invoice's payments.
+const maxCashBalanceTransactions = 300
+
+// setBankTransferReferences gives each payment made from the customer's
+// cash balance the reference on the bank transfer that funded it.
+//
+// Stripe doesn't tie a payment to a transfer: the cash balance is one pot.
+// Its transactions say when money came in (funded, with the transfer's
+// reference) and when it was applied to a payment. A payment takes the
+// reference of the last transfer in before it was applied, which is the
+// one Stripe matched to the invoice when the customer quoted it.
+func (c *Client) setBankTransferReferences(ctx context.Context, customerID string, payments []PaymentResult, links []paymentLink) error {
+	waiting := map[string]int{}
+	for i, l := range links {
+		if l.fromCashBalance && l.intentID != "" {
+			waiting[l.intentID] = i
+		}
+	}
+	if len(waiting) == 0 || customerID == "" {
+		return nil
+	}
+	params := &stripego.CustomerCashBalanceTransactionListParams{Customer: stripego.String(customerID)}
+	params.Limit = stripego.Int64(100)
+	// Newest first: applied holds the payments seen so far whose transfer
+	// is still to come, further back.
+	var applied []int
+	read := 0
+	for txn, err := range c.api.V1CustomerCashBalanceTransactions.List(ctx, params).All(ctx) {
+		if err != nil {
+			return fmt.Errorf("listing cash balance transactions of Stripe customer %s: %w", customerID, err)
+		}
+		switch txn.Type {
+		case stripego.CustomerCashBalanceTransactionTypeAppliedToPayment:
+			if a := txn.AppliedToPayment; a != nil && a.PaymentIntent != nil {
+				if i, ok := waiting[a.PaymentIntent.ID]; ok {
+					applied = append(applied, i)
+					delete(waiting, a.PaymentIntent.ID)
+				}
+			}
+		case stripego.CustomerCashBalanceTransactionTypeFunded:
+			if f := txn.Funded; f != nil && f.BankTransfer != nil {
+				for _, i := range applied {
+					payments[i].Reference = f.BankTransfer.Reference
+				}
+			}
+			applied = nil
+		}
+		read++
+		if (len(waiting) == 0 && len(applied) == 0) || read >= maxCashBalanceTransactions {
+			break
+		}
+	}
+	return nil
+}
+
+// InvoicesPaidBy returns the IDs of the invoices a PaymentIntent paid, or
+// was to pay: Stripe's refunds and disputes name the PaymentIntent, not
+// the invoice.
+func (c *Client) InvoicesPaidBy(ctx context.Context, paymentIntentID string) ([]string, error) {
+	params := &stripego.InvoicePaymentListParams{Payment: &stripego.InvoicePaymentListPaymentParams{
+		Type:          stripego.String(string(stripego.InvoicePaymentPaymentTypePaymentIntent)),
+		PaymentIntent: stripego.String(paymentIntentID),
+	}}
+	params.Limit = stripego.Int64(100)
+	var ids []string
+	for p, err := range c.api.V1InvoicePayments.List(ctx, params).All(ctx) {
+		if err != nil {
+			return nil, fmt.Errorf("listing invoice payments of PaymentIntent %s: %w", paymentIntentID, err)
+		}
+		if p.Invoice != nil && p.Invoice.ID != "" && !slices.Contains(ids, p.Invoice.ID) {
+			ids = append(ids, p.Invoice.ID)
+		}
+	}
+	return ids, nil
 }
 
 // paymentResult reads one invoice payment. Stripe has an invoice payment
@@ -96,6 +223,7 @@ func paymentResult(p *stripego.InvoicePayment) PaymentResult {
 			charge = intent.LatestCharge
 		}
 		res.Method = paymentMethodResult(p.Payment, charge)
+		res.Reference = paymentRecordReference(p.Payment.PaymentRecord)
 	}
 	transitions := p.StatusTransitions
 	if transitions == nil {
@@ -140,6 +268,19 @@ func paymentResult(p *stripego.InvoicePayment) PaymentResult {
 		}
 	}
 	return res
+}
+
+// paymentRecordReference is the reference given when a payment made outside
+// Stripe was recorded, such as a wire's or a check number, else the
+// record's description.
+func paymentRecordReference(rec *stripego.PaymentRecord) string {
+	if rec == nil {
+		return ""
+	}
+	if d := rec.ProcessorDetails; d != nil && d.Custom != nil && d.Custom.PaymentReference != "" {
+		return d.Custom.PaymentReference
+	}
+	return rec.Description
 }
 
 // lastAttemptFailed reports whether a PaymentIntent is waiting for a

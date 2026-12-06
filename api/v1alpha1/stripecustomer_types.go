@@ -60,6 +60,23 @@ type StripeCustomerStatus struct {
 	// +kubebuilder:validation:Optional
 	CustomerNumber int64 `json:"customerNumber,omitempty"`
 
+	// Balance is the Stripe customer's balance, which Stripe carries onto
+	// their next invoice, as a signed decimal string in the customer's
+	// currency. It's signed as Stripe signs it: positive for what the
+	// customer owes, negative for credit. Unset until it's been read.
+	//
+	// +kubebuilder:validation:Optional
+	Balance string `json:"balance,omitempty"`
+
+	// BalanceTransactions are the changes Stripe made to the balance, the
+	// newest 100, oldest first.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=100
+	// +listType=map
+	// +listMapKey=id
+	BalanceTransactions []StripeCustomerBalanceTransaction `json:"balanceTransactions,omitempty"`
+
 	// Conditions represent the latest available observations.
 	//
 	// +kubebuilder:validation:Optional
@@ -72,6 +89,44 @@ type StripeCustomerStatus struct {
 	//
 	// +kubebuilder:validation:Optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+}
+
+// StripeCustomerBalanceTransaction is one change to a Stripe customer's
+// balance.
+type StripeCustomerBalanceTransaction struct {
+	// ID is Stripe's customer balance transaction ID.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	ID string `json:"id"`
+
+	// Type is Stripe's type for the change, in Stripe's own words, such
+	// as "adjustment", "applied_to_invoice", "credit_note",
+	// "invoice_overpaid" or "invoice_too_small".
+	//
+	// +kubebuilder:validation:Required
+	Type string `json:"type"`
+
+	// Amount is the change, as a signed decimal string: negative for
+	// credit given to the customer, positive for a debit.
+	//
+	// +kubebuilder:validation:Required
+	Amount string `json:"amount"`
+
+	// Time is when the change was made.
+	//
+	// +kubebuilder:validation:Required
+	Time metav1.Time `json:"time"`
+
+	// Description is the note staff or Stripe gave the change.
+	//
+	// +kubebuilder:validation:Optional
+	Description string `json:"description,omitempty"`
+
+	// Invoice is the Stripe invoice the change belongs to, if any.
+	//
+	// +kubebuilder:validation:Optional
+	Invoice string `json:"invoice,omitempty"`
 }
 
 // StripeCustomer is the Schema for the stripecustomers API.

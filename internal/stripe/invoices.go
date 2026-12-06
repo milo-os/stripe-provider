@@ -203,6 +203,11 @@ type InvoiceResult struct {
 	// Payments are the invoice's payments, oldest first. A draft and a
 	// preview have none.
 	Payments []PaymentResult
+	// CreditNotes, Refunds and Disputes are what was credited, returned
+	// and disputed since, each oldest first.
+	CreditNotes []CreditNoteResult
+	Refunds     []RefundResult
+	Disputes    []DisputeResult
 }
 
 // TaxResult is one tax on an invoice, in minor units.
@@ -588,7 +593,9 @@ func (c *Client) findDraftInvoice(ctx context.Context, d InvoiceDraft) (string, 
 
 // invoiceResult reads Stripe's amounts. A preview holds only its first
 // lines inline, so the rest are listed. An invoice past draft has its
-// payments listed too: the one call more that a finalized invoice costs.
+// payments and its credit notes listed too: two calls more. It costs
+// another for each charge that's been refunded or disputed, and one for
+// the customer's bank transfers when a payment was made from them.
 func (c *Client) invoiceResult(ctx context.Context, inv *stripego.Invoice) (*InvoiceResult, error) {
 	res := &InvoiceResult{
 		ID: inv.ID, Status: string(inv.Status), Subtotal: inv.Subtotal, Total: inv.Total,
@@ -639,13 +646,23 @@ func (c *Client) invoiceResult(ctx context.Context, inv *stripego.Invoice) (*Inv
 		}
 	}
 	// A draft, and a preview, which Stripe also calls a draft, have no
-	// payments to list.
+	// payments to list, and nothing to credit, refund or dispute.
 	if inv.ID != "" && inv.Status != "" && inv.Status != stripego.InvoiceStatusDraft {
-		payments, err := c.invoicePayments(ctx, inv.ID)
+		payments, links, err := c.invoicePayments(ctx, inv.ID)
 		if err != nil {
 			return nil, err
 		}
+		customerID := ""
+		if inv.Customer != nil {
+			customerID = inv.Customer.ID
+		}
+		if err := c.setBankTransferReferences(ctx, customerID, payments, links); err != nil {
+			return nil, err
+		}
 		res.Payments = payments
+		if res.CreditNotes, res.Refunds, res.Disputes, err = c.invoiceCredits(ctx, inv.ID, links); err != nil {
+			return nil, err
+		}
 	}
 	return res, nil
 }

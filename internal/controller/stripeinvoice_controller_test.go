@@ -969,6 +969,150 @@ It("issues an invoice due on its own days, or the account's net days without the
 			Expect(get(draft).Status.Lines[0].TaxCode).To(BeEmpty())
 		})
 
+		It("records credit notes, refunds and disputes, and a payment's reference", func() {
+			readyCustomer("ingen")
+			readyProduct("rack-p5")
+			inv := realInvoice("credited", "ingen", "rack-p5")
+			inv.Spec.Finalize = true
+			Expect(k8sClient.Create(ctx, inv)).To(Succeed())
+			_, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+
+			// Paid by a bank transfer the customer sent.
+			paid := time.Date(2027, 1, 5, 0, 0, 0, 0, time.UTC)
+			stripe.stored.Status, stripe.stored.PaidAt = "paid", paid
+			stripe.stored.Payments = []stripeinternal.PaymentResult{{
+				ID: "inpay_transfer", Status: stripev1alpha1.StripeInvoicePaymentStatusSucceeded, Amount: 44573, Time: paid,
+				Method:    &stripeinternal.PaymentMethodResult{Type: stripev1alpha1.StripeInvoicePaymentMethodBankTransfer},
+				Reference: "INGEN 1042-0003",
+			}}
+			_, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			got := get(inv)
+			Expect(got.Status.Payments).To(HaveLen(1))
+			Expect(got.Status.Payments[0].Reference).To(Equal("INGEN 1042-0003"))
+			Expect(got.Status.CreditNotes).To(BeEmpty())
+			Expect(got.Status.Refunds).To(BeEmpty())
+			Expect(got.Status.Disputes).To(BeEmpty())
+
+			// Staff credit part of it, refunded; refund some more with no
+			// credit note; and the customer's bank opens a dispute.
+			credited := paid.Add(24 * time.Hour)
+			stripe.stored.CreditNotes = []stripeinternal.CreditNoteResult{
+				{
+					ID: "cn_0", Number: "1042-0003-CN-00", Status: stripev1alpha1.StripeInvoiceCreditNoteStatusVoid,
+					Amount: 1000, IssuedAt: paid.Add(-time.Hour), VoidedAt: paid.Add(-time.Minute),
+					Reason: stripev1alpha1.StripeInvoiceCreditReasonOther,
+				},
+				{
+					ID: "cn_1", Number: "1042-0003-CN-01", Status: stripev1alpha1.StripeInvoiceCreditNoteStatusIssued,
+					Amount: 20000, IssuedAt: credited, Reason: stripev1alpha1.StripeInvoiceCreditReasonProductUnsatisfactory,
+					Memo: "Cabling finished a week late",
+				},
+			}
+			stripe.stored.Refunds = []stripeinternal.RefundResult{
+				{
+					ID: "re_1", Status: stripev1alpha1.StripeInvoiceRefundStatusSucceeded, Amount: 20000, Time: credited,
+					PaymentID: "inpay_transfer", CreditNoteID: "cn_1", Reason: stripev1alpha1.StripeInvoiceCreditReasonProductUnsatisfactory,
+				},
+				{
+					ID: "re_2", Status: stripev1alpha1.StripeInvoiceRefundStatusPending, Amount: 500, Time: credited.Add(time.Hour),
+					PaymentID: "inpay_transfer", Reason: stripev1alpha1.StripeInvoiceCreditReasonRequestedByCustomer,
+				},
+			}
+			opened := paid.Add(72 * time.Hour)
+			stripe.stored.Disputes = []stripeinternal.DisputeResult{{
+				ID: "dp_1", Status: stripev1alpha1.StripeInvoiceDisputeStatusOpen, Amount: 24073, OpenedAt: opened,
+				PaymentID: "inpay_transfer", Reason: "product_not_received",
+			}}
+			now = opened.Add(time.Minute)
+			res, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(invoiceRefreshInterval), "a paid invoice is read again while a refund or dispute is undecided")
+			got = get(inv)
+			Expect(got.Status.CreditNotes).To(BeComparableTo([]stripev1alpha1.StripeInvoiceCreditNote{
+				{
+					ID: "cn_0", Number: "1042-0003-CN-00", Status: stripev1alpha1.StripeInvoiceCreditNoteStatusVoid,
+					Amount: "10.00", IssuedAt: metav1.NewTime(paid.Add(-time.Hour)), VoidedAt: ptr.To(metav1.NewTime(paid.Add(-time.Minute))),
+					Reason: stripev1alpha1.StripeInvoiceCreditReasonOther,
+				},
+				{
+					ID: "cn_1", Number: "1042-0003-CN-01", Status: stripev1alpha1.StripeInvoiceCreditNoteStatusIssued,
+					Amount: "200.00", IssuedAt: metav1.NewTime(credited),
+					Reason: stripev1alpha1.StripeInvoiceCreditReasonProductUnsatisfactory, Memo: "Cabling finished a week late",
+				},
+			}))
+			Expect(got.Status.Refunds).To(BeComparableTo([]stripev1alpha1.StripeInvoiceRefund{
+				{
+					ID: "re_1", Status: stripev1alpha1.StripeInvoiceRefundStatusSucceeded, Amount: "200.00", Time: metav1.NewTime(credited),
+					PaymentID: "inpay_transfer", CreditNoteID: "cn_1", Reason: stripev1alpha1.StripeInvoiceCreditReasonProductUnsatisfactory,
+				},
+				{
+					ID: "re_2", Status: stripev1alpha1.StripeInvoiceRefundStatusPending, Amount: "5.00", Time: metav1.NewTime(credited.Add(time.Hour)),
+					PaymentID: "inpay_transfer", Reason: stripev1alpha1.StripeInvoiceCreditReasonRequestedByCustomer,
+				},
+			}))
+			Expect(got.Status.Disputes).To(BeComparableTo([]stripev1alpha1.StripeInvoiceDispute{{
+				ID: "dp_1", Status: stripev1alpha1.StripeInvoiceDisputeStatusOpen, Amount: "240.73", OpenedAt: metav1.NewTime(opened),
+				PaymentID: "inpay_transfer", Reason: "product_not_received",
+			}}))
+
+			// The dispute is lost. Stripe keeps no time for that, so it's
+			// when the controller first reads it lost, and stays that.
+			lost := opened.Add(30 * 24 * time.Hour)
+			stripe.stored.Disputes[0].Status, stripe.stored.Disputes[0].Closed = stripev1alpha1.StripeInvoiceDisputeStatusLost, true
+			now = lost
+			_, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			got = get(inv)
+			Expect(got.Status.Disputes[0].Status).To(Equal(stripev1alpha1.StripeInvoiceDisputeStatusLost))
+			Expect(got.Status.Disputes[0].ClosedAt.Time).To(BeTemporally("==", lost))
+			now = lost.Add(6 * time.Hour)
+			_, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(get(inv).Status.Disputes[0].ClosedAt.Time).To(BeTemporally("==", lost), "read again later, it closed when it closed")
+
+			// A second dispute is won: Stripe says when the funds came back.
+			won := lost.Add(48 * time.Hour)
+			stripe.stored.Disputes = append(stripe.stored.Disputes, stripeinternal.DisputeResult{
+				ID: "dp_2", Status: stripev1alpha1.StripeInvoiceDisputeStatusWon, Amount: 500, OpenedAt: lost.Add(time.Hour),
+				Closed: true, ClosedAt: won, PaymentID: "inpay_transfer", Reason: "duplicate",
+			})
+			now = won.Add(24 * time.Hour)
+			res, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(invoiceRefreshInterval), "the second refund is still on its way")
+			got = get(inv)
+			Expect(got.Status.Disputes).To(HaveLen(2))
+			Expect(got.Status.Disputes[0].ClosedAt.Time).To(BeTemporally("==", lost))
+			Expect(got.Status.Disputes[1].ClosedAt.Time).To(BeTemporally("==", won))
+
+			// Once the refund lands nothing is undecided, and it's done.
+			stripe.stored.Refunds[1].Status = stripev1alpha1.StripeInvoiceRefundStatusSucceeded
+			res, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(BeZero())
+		})
+
+		It("keeps the newest credit notes, refunds and disputes that status holds", func() {
+			start := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+			result := &stripeinternal.InvoiceResult{}
+			for i := range 55 {
+				at := start.Add(time.Duration(i) * time.Hour)
+				result.CreditNotes = append(result.CreditNotes, stripeinternal.CreditNoteResult{ID: fmt.Sprintf("cn_%02d", i), IssuedAt: at})
+				result.Refunds = append(result.Refunds, stripeinternal.RefundResult{ID: fmt.Sprintf("re_%02d", i), Time: at})
+				result.Disputes = append(result.Disputes, stripeinternal.DisputeResult{ID: fmt.Sprintf("dp_%02d", i), OpenedAt: at})
+			}
+			notes, refunds, disputes := invoiceCreditNotes(result), invoiceRefunds(result), invoiceDisputes(result, nil, start)
+			Expect(notes).To(HaveLen(maxStatusCreditNotes))
+			Expect(notes[0].ID).To(Equal("cn_05"))
+			Expect(refunds).To(HaveLen(maxStatusRefunds))
+			Expect(refunds[0].ID).To(Equal("re_05"))
+			Expect(disputes).To(HaveLen(maxStatusDisputes))
+			Expect(disputes[0].ID).To(Equal("dp_35"))
+			Expect(disputes[len(disputes)-1].ID).To(Equal("dp_54"))
+		})
+
 		It("lets an invoice's lines change until it's finalized", func() {
 			inv := realInvoice("rules", "acme", "rack-v1")
 			Expect(k8sClient.Create(ctx, inv)).To(Succeed())

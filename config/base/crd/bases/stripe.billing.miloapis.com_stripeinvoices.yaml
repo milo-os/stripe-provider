@@ -346,12 +346,129 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              creditNotes:
+                description: |-
+                  CreditNotes are the credit notes issued against the invoice, oldest
+                  first, voided ones included. The newest 50 are kept.
+                items:
+                  description: StripeInvoiceCreditNote is one Stripe credit note against
+                    an invoice.
+                  properties:
+                    amount:
+                      description: Amount is the credit note's total, tax included.
+                      type: string
+                    id:
+                      description: ID is Stripe's credit note ID.
+                      minLength: 1
+                      type: string
+                    issuedAt:
+                      description: IssuedAt is when it was created.
+                      format: date-time
+                      type: string
+                    memo:
+                      description: Memo is the note printed on the credit note.
+                      type: string
+                    number:
+                      description: Number is the credit note's number, as the customer
+                        sees it.
+                      type: string
+                    reason:
+                      description: 'Reason is why it was issued: Other when Stripe
+                        has none.'
+                      enum:
+                      - Duplicate
+                      - Fraudulent
+                      - OrderChange
+                      - ProductUnsatisfactory
+                      - RequestedByCustomer
+                      - Other
+                      type: string
+                    status:
+                      description: Status is Issued or Void.
+                      enum:
+                      - Issued
+                      - Void
+                      type: string
+                    voidedAt:
+                      description: VoidedAt is when a Void credit note was voided.
+                      format: date-time
+                      type: string
+                  required:
+                  - amount
+                  - id
+                  - issuedAt
+                  - status
+                  type: object
+                maxItems: 50
+                type: array
+                x-kubernetes-list-map-keys:
+                - id
+                x-kubernetes-list-type: map
               dashboardUrl:
                 description: DashboardURL opens the draft in the Stripe dashboard.
                 type: string
               discount:
                 description: Discount is the sum of the discounts.
                 type: string
+              disputes:
+                description: |-
+                  Disputes are the disputes and inquiries the customer's bank opened
+                  against the invoice's payments, oldest first. The newest 20 are
+                  kept.
+                items:
+                  description: |-
+                    StripeInvoiceDispute is a dispute, or an inquiry that may become one,
+                    against one of the invoice's payments.
+                  properties:
+                    amount:
+                      description: Amount is what's disputed.
+                      type: string
+                    closedAt:
+                      description: |-
+                        ClosedAt is when the dispute was won or lost, or the inquiry closed.
+                        Stripe gives no such time: for a dispute that's won it's when the
+                        funds came back, and otherwise when this controller first read it
+                        closed, which Stripe's event makes moments after.
+                      format: date-time
+                      type: string
+                    id:
+                      description: ID is Stripe's dispute ID.
+                      minLength: 1
+                      type: string
+                    openedAt:
+                      description: OpenedAt is when Stripe created the dispute.
+                      format: date-time
+                      type: string
+                    paymentId:
+                      description: PaymentID is the id, in payments, of the disputed
+                        payment.
+                      type: string
+                    reason:
+                      description: |-
+                        Reason is the bank's reason, in Stripe's own words, such as
+                        "fraudulent" or "product_not_received".
+                      type: string
+                    status:
+                      description: |-
+                        Status is Inquiry, Open, Won or Lost. An inquiry closed without a
+                        chargeback stays Inquiry, with closedAt set.
+                      enum:
+                      - Inquiry
+                      - Open
+                      - Won
+                      - Lost
+                      type: string
+                  required:
+                  - amount
+                  - id
+                  - openedAt
+                  - status
+                  type: object
+                maxItems: 20
+                type: array
+                x-kubernetes-list-map-keys:
+                - id
+                x-kubernetes-list-type: map
               dueDate:
                 description: DueDate is when payment is due, for an invoice that's
                   sent.
@@ -503,6 +620,14 @@ spec:
                       required:
                       - type
                       type: object
+                    reference:
+                      description: |-
+                        Reference is what the payer quoted with the payment, to match it to
+                        a bank statement: the reference on the bank transfer that funded a
+                        BankTransfer payment, or the reference given when an OutOfBand
+                        payment was recorded, else its description. Unset for a card or
+                        debit, or when none was given.
+                      type: string
                     status:
                       description: Status is Succeeded, Failed, Pending or Canceled.
                       enum:
@@ -515,6 +640,75 @@ spec:
                       description: |-
                         Time is when the payment reached its status: when it was paid or
                         canceled, when its last attempt failed, or when it was created.
+                      format: date-time
+                      type: string
+                  required:
+                  - amount
+                  - id
+                  - status
+                  - time
+                  type: object
+                maxItems: 50
+                type: array
+                x-kubernetes-list-map-keys:
+                - id
+                x-kubernetes-list-type: map
+              refunds:
+                description: |-
+                  Refunds are the refunds of the invoice's payments, oldest first,
+                  whether or not a credit note was issued with them. A credit note
+                  settled outside Stripe is listed as a refund too, so the money that
+                  left shows. The newest 50 are kept.
+                items:
+                  description: |-
+                    StripeInvoiceRefund is money returned to the customer from one of the
+                    invoice's payments.
+                  properties:
+                    amount:
+                      description: Amount is what was returned.
+                      type: string
+                    creditNoteId:
+                      description: |-
+                        CreditNoteID is the id, in creditNotes, of the credit note that
+                        lists the refund. Unset for a refund made without one, which leaves
+                        the invoice as charged.
+                      type: string
+                    id:
+                      description: |-
+                        ID is Stripe's refund ID. A credit note's amount settled outside
+                        Stripe has no refund in Stripe: its entry's ID is the credit note's,
+                        followed by "-out-of-band".
+                      minLength: 1
+                      type: string
+                    paymentId:
+                      description: |-
+                        PaymentID is the id, in payments, of the payment refunded. Unset for
+                        an amount settled outside Stripe.
+                      type: string
+                    reason:
+                      description: |-
+                        Reason is why the money was returned: the refund's own reason, else
+                        its credit note's, else Other.
+                      enum:
+                      - Duplicate
+                      - Fraudulent
+                      - OrderChange
+                      - ProductUnsatisfactory
+                      - RequestedByCustomer
+                      - Other
+                      type: string
+                    status:
+                      description: Status is Succeeded, Pending, Failed or Canceled.
+                      enum:
+                      - Succeeded
+                      - Pending
+                      - Failed
+                      - Canceled
+                      type: string
+                    time:
+                      description: |-
+                        Time is when the refund was made. Stripe doesn't say when it reached
+                        its status.
                       format: date-time
                       type: string
                   required:

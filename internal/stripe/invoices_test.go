@@ -35,6 +35,10 @@ type fakeInvoices struct {
 	// /v1/invoice_payments, newest first as Stripe lists them. Empty is an
 	// invoice with none.
 	payments string
+	// gets are the bodies of other GETs, by path: a list's by its path
+	// alone, or by its path and the charge it's asked for, as in
+	// "/v1/refunds?charge=ch_1". A list that isn't here is empty.
+	gets map[string]string
 	// coupons are the coupon IDs that exist.
 	coupons map[string]bool
 }
@@ -73,6 +77,21 @@ func (f *fakeInvoices) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if ok && form.Get(item+"price_data[product]") != "" || ok && form.Get(strings.TrimSuffix(item, "[")+"[price_data][product]") != "" {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"You may only specify one of these parameters: price_data, tax_code.","param":"price_data"}}`))
+			return
+		}
+	}
+	if r.Method == http.MethodGet {
+		byCharge := r.URL.Path + "?charge=" + form.Get("charge")
+		for _, key := range []string{byCharge, r.URL.Path} {
+			if body, ok := f.gets[key]; ok && (key == byCharge) == (form.Get("charge") != "") {
+				_, _ = w.Write([]byte(body))
+				return
+			}
+		}
+		switch path := r.URL.Path; {
+		case path == "/v1/credit_notes", path == "/v1/refunds", path == "/v1/disputes",
+			strings.HasSuffix(path, "/cash_balance_transactions"), strings.HasSuffix(path, "/balance_transactions"):
+			_, _ = w.Write([]byte(`{"object":"list","data":[],"has_more":false}`))
 			return
 		}
 	}
@@ -427,10 +446,11 @@ func TestFinalizeInvoice(t *testing.T) {
 	if finalize < 1 || f.requests[finalize-1].path != "/v1/invoices/in_1" || f.requests[finalize-1].method != http.MethodPost {
 		t.Errorf("the tax update should come just before finalizing: %v", f.requests)
 	}
-	// The invoice is open now, so its payments are read: the one Stripe
-	// makes for it when it's finalized.
-	if finalize != len(f.requests)-2 || f.requests[len(f.requests)-1].path != "/v1/invoice_payments" {
-		t.Errorf("only reading the payments should follow finalizing: %v", f.requests)
+	// The invoice is open now, so its payments are read, the one Stripe
+	// makes for it when it's finalized, and its credit notes.
+	if finalize != len(f.requests)-3 || f.requests[finalize+1].path != "/v1/invoice_payments" ||
+		f.requests[finalize+2].path != "/v1/credit_notes" {
+		t.Errorf("only reading the payments and credit notes should follow finalizing: %v", f.requests)
 	}
 	if res.Status != "open" || res.Number != "DATUM-0042" || res.HostedInvoiceURL == "" || res.FinalizedAt.IsZero() {
 		t.Errorf("result = %+v", res)

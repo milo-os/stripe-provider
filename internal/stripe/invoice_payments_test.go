@@ -130,10 +130,11 @@ func TestRetrieveInvoice_OneCardPayment(t *testing.T) {
 		t.Errorf("payments = %+v, want %+v", res.Payments, want)
 	}
 
-	// Reading a paid invoice is two calls: the invoice, and its payments
-	// with what each was paid by.
-	if len(f.requests) != 2 {
-		t.Fatalf("made %d Stripe calls, want 2: %v", len(f.requests), f.requests)
+	// Reading a paid invoice nobody has refunded or disputed is three
+	// calls: the invoice, its payments with what each was paid by, and its
+	// credit notes.
+	if len(f.requests) != 3 || len(f.find(http.MethodGet, "/v1/credit_notes")) != 1 {
+		t.Fatalf("made %d Stripe calls, want 3: %v", len(f.requests), f.requests)
 	}
 	list := f.find(http.MethodGet, "/v1/invoice_payments")
 	if len(list) != 1 || list[0].form.Get("invoice") != "in_1" {
@@ -219,6 +220,8 @@ func TestRetrieveInvoice_OutOfBandPayment(t *testing.T) {
 		{
 			ID: "inpay_wire", Status: stripev1alpha1.StripeInvoicePaymentStatusSucceeded, Amount: 61515, Time: unix(1796100000),
 			Method: &PaymentMethodResult{Type: stripev1alpha1.StripeInvoicePaymentMethodOutOfBand},
+			// What staff gave when they recorded the wire.
+			Reference: "WIRE-2291",
 		},
 	}
 	if !reflect.DeepEqual(res.Payments, want) {

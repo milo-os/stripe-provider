@@ -64,8 +64,18 @@ settings on every line. See
   activity timeline each time Stripe emails an invoice. `invoice.finalized`,
   `invoice.paid`, `invoice.payment_failed`, `invoice.payment_succeeded`,
   `invoice.voided`, `invoice.marked_uncollectible`, `invoice.deleted` and
-  `invoice.updated` have a real invoice's `StripeInvoice` read again. The
+  `invoice.updated` have a real invoice's `StripeInvoice` read again. So do
+  `credit_note.created`, `credit_note.updated`, `credit_note.voided`,
+  `charge.refunded`, `charge.refund.updated`, `refund.created`,
+  `refund.updated`, `refund.failed`, `charge.dispute.created`,
+  `charge.dispute.updated`, `charge.dispute.closed`,
+  `charge.dispute.funds_withdrawn` and `charge.dispute.funds_reinstated`,
+  for the invoice the credit note, refund or dispute belongs to.
+  `customer.updated` has the `StripeCustomer`'s balance read again. The
   endpoint has to be subscribed to each of them in Stripe.
+- **StripeCustomer balance controller** — publishes each Stripe customer's
+  balance and the changes to it on `StripeCustomer.status`, for the account
+  ledger.
 
 ## Develop
 
