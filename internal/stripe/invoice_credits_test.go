@@ -265,28 +265,40 @@ func TestRetrieveInvoice_DisputeThroughEachStatus(t *testing.T) {
 	}
 }
 
+// A customer's cash balance transactions, as Stripe lists them. Each is in
+// one currency.
+func cashFunded(id, currency, reference string, amount, at int64) string {
+	return `{"id":"` + id + `","object":"customer_cash_balance_transaction","type":"funded","currency":"` + currency + `",
+	  "created":` + itoa(at) + `,"net_amount":` + itoa(amount) + `,
+	  "funded":{"bank_transfer":{"type":"us_bank_transfer","reference":"` + reference + `","us_bank_transfer":{"network":"ach","sender_name":"HALCYON ROBOTICS"}}}}`
+}
+
+func cashApplied(id, currency, intent string, amount, at int64) string {
+	return `{"id":"` + id + `","object":"customer_cash_balance_transaction","type":"applied_to_payment","currency":"` + currency + `",
+	  "created":` + itoa(at) + `,"net_amount":` + itoa(-amount) + `,"applied_to_payment":{"payment_intent":"` + intent + `"}}`
+}
+
+func cashOther(id, kind, currency string, amount, at int64) string {
+	return `{"id":"` + id + `","object":"customer_cash_balance_transaction","type":"` + kind + `","currency":"` + currency + `",
+	  "created":` + itoa(at) + `,"net_amount":` + itoa(amount) + `}`
+}
+
 func TestRetrieveInvoice_BankTransferReference(t *testing.T) {
 	// The customer's cash balance, newest first: a later transfer for
 	// another invoice, then the one that paid this invoice's part payment,
 	// then an earlier one.
-	funded := func(id, reference string, at int64) string {
-		return `{"id":"` + id + `","object":"customer_cash_balance_transaction","type":"funded","created":` + itoa(at) + `,"net_amount":20000,
-		  "funded":{"bank_transfer":{"type":"us_bank_transfer","reference":"` + reference + `","us_bank_transfer":{"network":"ach","sender_name":"HALCYON ROBOTICS"}}}}`
-	}
-	applied := func(id, intent string, at int64) string {
-		return `{"id":"` + id + `","object":"customer_cash_balance_transaction","type":"applied_to_payment","created":` + itoa(at) + `,"net_amount":-20000,
-		  "applied_to_payment":{"payment_intent":"` + intent + `"}}`
-	}
 	f := &fakeInvoices{
 		invoice:  `{"id":"in_1","object":"invoice","status":"open","customer":"cus_1","amount_paid":20000,"amount_remaining":41515}`,
 		payments: listOf(partPaidByTransfer, waitingForTheRest),
 		gets: map[string]string{"/v1/customers/cus_1/cash_balance_transactions": listOf(
-			applied("ccsbtxn_6", "pi_later", 1796190001),
-			funded("ccsbtxn_5", "HALCYON 1042-0004", 1796190000),
-			applied("ccsbtxn_4", "pi_3", 1796090000),
-			funded("ccsbtxn_3", "HALCYON 1042-0002", 1796089990),
-			applied("ccsbtxn_2", "pi_earlier", 1796000001),
-			funded("ccsbtxn_1", "HALCYON 1042-0001", 1796000000),
+			cashApplied("ccsbtxn_6", "usd", "pi_later", 20000, 1796190001),
+			cashFunded("ccsbtxn_5", "usd", "HALCYON 1042-0004", 20000, 1796190000),
+			cashApplied("ccsbtxn_4", "usd", "pi_3", 20000, 1796090000),
+			// A transfer in euros, between the two: no part of this payment.
+			cashFunded("ccsbtxn_3e", "eur", "HALCYON EUR", 20000, 1796089995),
+			cashFunded("ccsbtxn_3", "usd", "HALCYON 1042-0002", 20000, 1796089990),
+			cashApplied("ccsbtxn_2", "usd", "pi_earlier", 20000, 1796000001),
+			cashFunded("ccsbtxn_1", "usd", "HALCYON 1042-0001", 20000, 1796000000),
 		)},
 	}
 	res := retrieveCredits(t, f)
@@ -306,6 +318,179 @@ func TestRetrieveInvoice_BankTransferReference(t *testing.T) {
 	retrieveCredits(t, f)
 	if n := len(f.find(http.MethodGet, "/v1/customers/cus_1/cash_balance_transactions")); n != 0 {
 		t.Errorf("cash balance read %d times for a card payment", n)
+	}
+}
+
+// bankTransferReferences reads the references of payments made from the
+// cash balance by the given PaymentIntents, with the customer's cash
+// balance transactions as given, newest first.
+func bankTransferReferences(t *testing.T, intents []string, newestFirst ...string) map[string]string {
+	t.Helper()
+	f := &fakeInvoices{gets: map[string]string{"/v1/customers/cus_1/cash_balance_transactions": listOf(newestFirst...)}}
+	payments := make([]PaymentResult, len(intents))
+	links := make([]paymentLink, len(intents))
+	for i, intent := range intents {
+		payments[i] = PaymentResult{ID: "inpay_" + intent}
+		links[i] = paymentLink{paymentID: "inpay_" + intent, intentID: intent, fromCashBalance: true}
+	}
+	if err := newInvoicesClient(t, f).setBankTransferReferences(context.Background(), "cus_1", payments, links); err != nil {
+		t.Fatalf("setBankTransferReferences: %v", err)
+	}
+	out := map[string]string{}
+	for i, intent := range intents {
+		out[intent] = payments[i].Reference
+	}
+	return out
+}
+
+func TestBankTransferReferences_AreMatchedWithinACurrency(t *testing.T) {
+	// A customer who pays in dollars and in euros. The transfers and what
+	// they paid are interleaved: read without regard to currency, the euro
+	// transfer would be taken as funding the dollar payment.
+	got := bankTransferReferences(t, []string{"pi_usd", "pi_eur"},
+		cashFunded("ccsbtxn_6", "usd", "USD LATER", 70000, 1796000600),
+		cashApplied("ccsbtxn_5", "eur", "pi_eur", 30000, 1796000500),
+		cashApplied("ccsbtxn_4", "usd", "pi_usd", 50000, 1796000400),
+		cashFunded("ccsbtxn_3", "eur", "EUR 1042-0007", 30000, 1796000300),
+		cashFunded("ccsbtxn_2", "usd", "USD 1042-0006", 50000, 1796000200),
+		cashFunded("ccsbtxn_1", "eur", "EUR EARLIER", 10000, 1796000100),
+	)
+	want := map[string]string{"pi_usd": "USD 1042-0006", "pi_eur": "EUR 1042-0007"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("references = %v, want %v: each from a transfer in its own currency", got, want)
+	}
+
+	// The same, with the dollar transfer further back than Stripe's records
+	// go: the dollar payment has no reference, not the euro transfer's.
+	got = bankTransferReferences(t, []string{"pi_usd", "pi_eur"},
+		cashFunded("ccsbtxn_4", "usd", "USD LATER", 70000, 1796000600),
+		cashApplied("ccsbtxn_3", "eur", "pi_eur", 30000, 1796000500),
+		cashApplied("ccsbtxn_2", "usd", "pi_usd", 50000, 1796000400),
+		cashFunded("ccsbtxn_1", "eur", "EUR 1042-0007", 30000, 1796000300),
+	)
+	want = map[string]string{"pi_usd": "", "pi_eur": "EUR 1042-0007"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("references = %v, want %v", got, want)
+	}
+
+	// Each currency's sums are its own: what was applied in euros doesn't
+	// count against a dollar transfer.
+	got = bankTransferReferences(t, []string{"pi_usd"},
+		cashApplied("ccsbtxn_3", "eur", "pi_other", 90000, 1796000300),
+		cashApplied("ccsbtxn_2", "usd", "pi_usd", 50000, 1796000200),
+		cashFunded("ccsbtxn_1", "usd", "USD 1042-0006", 50000, 1796000100),
+	)
+	if got["pi_usd"] != "USD 1042-0006" {
+		t.Errorf("reference = %q, want the dollar transfer's", got["pi_usd"])
+	}
+}
+
+func TestBankTransferReferences_AreLeftOutWhenTheTransferIsUncertain(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		newestFirst []string
+		want        string
+	}{
+		{
+			// One transfer for two invoices: both are certainly its.
+			name: "one transfer that paid this and another invoice",
+			newestFirst: []string{
+				cashApplied("ccsbtxn_3", "usd", "pi_other", 30000, 1796000300),
+				cashApplied("ccsbtxn_2", "usd", "pi_1", 20000, 1796000200),
+				cashFunded("ccsbtxn_1", "usd", "HALCYON NOV", 50000, 1796000100),
+			},
+			want: "HALCYON NOV",
+		},
+		{
+			// A transfer for more than the invoice, the rest left over.
+			name: "an overpayment",
+			newestFirst: []string{
+				cashApplied("ccsbtxn_2", "usd", "pi_1", 20000, 1796000200),
+				cashFunded("ccsbtxn_1", "usd", "HALCYON NOV", 20500, 1796000100),
+			},
+			want: "HALCYON NOV",
+		},
+		{
+			name: "two transfers that paid it between them",
+			newestFirst: []string{
+				cashApplied("ccsbtxn_3", "usd", "pi_1", 20000, 1796000300),
+				cashFunded("ccsbtxn_2", "usd", "SECOND HALF", 10000, 1796000200),
+				cashFunded("ccsbtxn_1", "usd", "FIRST HALF", 10000, 1796000100),
+			},
+		},
+		{
+			name: "a transfer topped up from what an earlier one left",
+			newestFirst: []string{
+				cashApplied("ccsbtxn_4", "usd", "pi_1", 20000, 1796000400),
+				cashFunded("ccsbtxn_3", "usd", "SHORT BY FIVE", 19500, 1796000300),
+				cashApplied("ccsbtxn_2", "usd", "pi_earlier", 20000, 1796000200),
+				cashFunded("ccsbtxn_1", "usd", "OVER BY FIVE", 20500, 1796000100),
+			},
+		},
+		{
+			name: "a transfer that also paid another invoice, and wasn't enough for both",
+			newestFirst: []string{
+				cashApplied("ccsbtxn_3", "usd", "pi_other", 15000, 1796000300),
+				cashApplied("ccsbtxn_2", "usd", "pi_1", 20000, 1796000200),
+				cashFunded("ccsbtxn_1", "usd", "HALCYON NOV", 20000, 1796000100),
+			},
+		},
+		{
+			name: "money back from another payment since the transfer",
+			newestFirst: []string{
+				cashApplied("ccsbtxn_3", "usd", "pi_1", 20000, 1796000300),
+				cashOther("ccsbtxn_2", "unapplied_from_payment", "usd", 20000, 1796000200),
+				cashFunded("ccsbtxn_1", "usd", "HALCYON NOV", 20000, 1796000100),
+			},
+		},
+		{
+			name: "a refund to the cash balance since the transfer",
+			newestFirst: []string{
+				cashApplied("ccsbtxn_3", "usd", "pi_1", 20000, 1796000300),
+				cashOther("ccsbtxn_2", "refunded_from_payment", "usd", 20000, 1796000200),
+				cashFunded("ccsbtxn_1", "usd", "HALCYON NOV", 20000, 1796000100),
+			},
+		},
+		{
+			name: "a transfer reversed since",
+			newestFirst: []string{
+				cashOther("ccsbtxn_3", "funding_reversed", "usd", -20000, 1796000300),
+				cashApplied("ccsbtxn_2", "usd", "pi_1", 20000, 1796000200),
+				cashFunded("ccsbtxn_1", "usd", "HALCYON NOV", 20000, 1796000100),
+			},
+		},
+		{
+			name: "funding that isn't a bank transfer",
+			newestFirst: []string{
+				cashApplied("ccsbtxn_2", "usd", "pi_1", 20000, 1796000200),
+				`{"id":"ccsbtxn_1","object":"customer_cash_balance_transaction","type":"funded","currency":"usd","created":1796000100,"net_amount":20000,"funded":{"bank_transfer":null}}`,
+				cashFunded("ccsbtxn_0", "usd", "AN EARLIER TRANSFER", 20000, 1796000000),
+			},
+		},
+		{
+			name: "a transaction Stripe gives no currency for",
+			newestFirst: []string{
+				cashApplied("ccsbtxn_3", "usd", "pi_1", 20000, 1796000300),
+				cashOther("ccsbtxn_2", "funded", "", 20000, 1796000200),
+				cashFunded("ccsbtxn_1", "usd", "HALCYON NOV", 20000, 1796000100),
+			},
+		},
+		{
+			// Something else in another currency doesn't cast doubt on it.
+			name: "money back in another currency since the transfer",
+			newestFirst: []string{
+				cashApplied("ccsbtxn_3", "usd", "pi_1", 20000, 1796000300),
+				cashOther("ccsbtxn_2", "unapplied_from_payment", "eur", 20000, 1796000200),
+				cashFunded("ccsbtxn_1", "usd", "HALCYON NOV", 20000, 1796000100),
+			},
+			want: "HALCYON NOV",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := bankTransferReferences(t, []string{"pi_1"}, tc.newestFirst...)["pi_1"]; got != tc.want {
+				t.Errorf("reference = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

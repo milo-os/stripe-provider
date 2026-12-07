@@ -628,7 +628,8 @@ spec:
                         a bank statement: the reference on the bank transfer that funded a
                         BankTransfer payment, or the reference given when an OutOfBand
                         payment was recorded, else its description. Unset for a card or
-                        debit, or when none was given.
+                        debit, when none was given, or when Stripe's records don't say for
+                        certain which transfer funded the payment.
                       type: string
                     status:
                       description: Status is Succeeded, Failed, Pending or Canceled.

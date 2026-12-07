@@ -280,15 +280,34 @@ attempted: Stripe's events have the invoice read again.
 | `time` | When it reached its status: `paid_at`, `canceled_at`, or the failed charge's time. The payment's `created` when Stripe has nothing better. |
 | `method` | `Card` or `BankAccount` (a US bank account) with brand, last four and bank name, from the charge's payment method details. `BankTransfer` is a payment from the customer's cash balance, which a bank transfer they sent funds. `OutOfBand` is a payment record: one made outside Stripe and recorded on the invoice. Anything else is `Other`. Unset when Stripe doesn't say. |
 | `failureReason` | On a `Failed` payment: `Declined`, `InsufficientFunds`, `ExpiredCard`, `AuthenticationRequired` or `ProcessingError`, by the mapping payment method setup uses. Stripe's codes aren't kept. |
-| `reference` | What the payer quoted, to match the payment to a bank statement. For a `BankTransfer`, the reference on the bank transfer that funded it. For an `OutOfBand` payment, the payment record's reference (`processor_details.custom.payment_reference`), else its description. Unset otherwise. |
+| `reference` | What the payer quoted, to match the payment to a bank statement. For a `BankTransfer`, the reference on the bank transfer that funded it, when it's certain which that was. For an `OutOfBand` payment, the payment record's reference (`processor_details.custom.payment_reference`), else its description. Unset otherwise. |
 
 Stripe doesn't tie a payment made from the cash balance to a transfer: the
-balance is one pot. Its transactions say when a transfer came in, with its
-reference, and when money was applied to a payment. A payment takes the
-reference of the last transfer in before it was applied, which is the one
-Stripe matched to the invoice when the customer quoted it. Reading them is
-one call more, made only for an invoice with a payment from the cash
-balance, and looks back at most 300 transactions.
+balance is a pot of money per currency. Its transactions say when a
+transfer came in, with its reference, and when money was applied to a
+payment. References are matched within a currency, by the currency Stripe
+gives each transaction: a transfer in one currency never funds a payment
+in another, however the two are interleaved.
+
+A payment takes a transfer's reference only when Stripe's records leave no
+doubt, within its currency:
+
+- the transfer is the last thing that happened to the balance before money
+  was applied to the payment, other than money applied to other payments;
+- the transfer alone covers everything applied from the balance before the
+  next transfer, so none of it had to come from earlier money;
+- no transfer was reversed since; and
+- the funding is a bank transfer.
+
+Otherwise the payment has no reference, rather than a guessed one. That
+covers two transfers that paid one invoice between them, a transfer topped
+up from what an earlier one left, money returned to the balance from
+another payment or a refund, a transaction Stripe gives no currency for,
+and a transfer more than 300 transactions back. One transfer that paid
+several invoices in full gives each its reference.
+
+Reading the transactions is one call more, made only for an invoice with a
+payment from the cash balance.
 
 Stripe retries a failed charge on the same PaymentIntent, so the same
 invoice payment. A charge that fails and later succeeds is one entry that
