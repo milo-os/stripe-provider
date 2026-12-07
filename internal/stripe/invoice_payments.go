@@ -161,21 +161,26 @@ type cashStretch struct {
 // each transaction: a transfer in one currency never funds a payment in
 // another.
 //
-// A payment takes a transfer's reference only when, within its currency:
+// A payment takes a transfer's reference only when the transfer is the
+// only money that could have paid it. Within the payment's currency:
 //
 //   - the transfer is the last thing that happened to the balance before
 //     money was applied to the payment, other than money applied to other
 //     payments;
-//   - the transfer alone covers everything applied from the balance before
-//     the next transfer, so none of it had to come from earlier money;
+//   - the balance was at zero when the transfer came in, by the ending
+//     balance Stripe gives the transaction, so nothing already there could
+//     have paid instead;
+//   - the transfer covers everything applied from the balance before the
+//     next transfer;
 //   - no transfer was reversed since; and
 //   - the funding is a bank transfer.
 //
 // Anything else leaves the payment without a reference rather than with a
-// guess: two transfers that paid one invoice between them, a transfer
-// topped up from what an earlier one left, money returned to the balance
-// from another payment or a refund, a transaction Stripe gives no currency
-// for, or a transfer further back than maxCashBalanceTransactions.
+// guess: a transfer onto money already on the balance, even when the
+// transfer alone would have been enough; two transfers that paid one
+// invoice between them; money returned to the balance from another payment
+// or a refund; a transaction Stripe gives no currency for; or a transfer
+// further back than maxCashBalanceTransactions.
 func (c *Client) setBankTransferReferences(ctx context.Context, customerID string, payments []PaymentResult, links []paymentLink) error {
 	waiting := map[string]int{}
 	for i, l := range links {
@@ -222,7 +227,12 @@ func (c *Client) setBankTransferReferences(ctx context.Context, customerID strin
 				}
 			}
 		case stripego.CustomerCashBalanceTransactionTypeFunded:
-			if f := txn.Funded; f != nil && f.BankTransfer != nil && !stretch.reversed && txn.NetAmount >= stretch.applied {
+			// What was on the balance before the transfer came in. Stripe
+			// spends the balance as one sum, so with anything there the
+			// transfer isn't the only money that could have paid.
+			before := txn.EndingBalance - txn.NetAmount
+			if f := txn.Funded; f != nil && f.BankTransfer != nil && !stretch.reversed &&
+				before == 0 && txn.NetAmount >= stretch.applied {
 				for _, i := range stretch.payments {
 					payments[i].Reference = f.BankTransfer.Reference
 				}
