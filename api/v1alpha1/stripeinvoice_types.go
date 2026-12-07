@@ -334,10 +334,12 @@ type StripeInvoiceStatus struct {
 	MarkedUncollectibleAt *metav1.Time `json:"markedUncollectibleAt,omitempty"`
 
 	// Payments are the invoice's payments in Stripe, oldest first: one per
-	// Stripe invoice payment, whatever came of it. Stripe retries a failed
-	// charge as the same payment, so one that fails and later succeeds is
-	// one entry whose status changes. Only an Invoice has them. The newest
-	// 50 are kept.
+	// Stripe invoice payment that's been tried, whatever came of it. Stripe
+	// retries a failed charge as the same payment, so one that fails and
+	// later succeeds is one entry whose status changes. The payment Stripe
+	// makes for an invoice when it's finalized isn't listed until someone
+	// tries to pay it, so an invoice sent for payment has none while it
+	// waits. Only an Invoice has them. The newest 50 are kept.
 	//
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MaxItems=50
@@ -483,8 +485,9 @@ const (
 	// StripeInvoicePaymentStatusFailed is an open payment whose last attempt
 	// failed. Stripe may try it again.
 	StripeInvoicePaymentStatusFailed StripeInvoicePaymentStatus = "Failed"
-	// StripeInvoicePaymentStatusPending is an open payment that hasn't been
-	// attempted, or whose attempt hasn't finished.
+	// StripeInvoicePaymentStatusPending is an open payment that's under
+	// way: it's processing, or it's waiting on the customer to authenticate
+	// it or to send a bank transfer.
 	StripeInvoicePaymentStatusPending StripeInvoicePaymentStatus = "Pending"
 	// StripeInvoicePaymentStatusCanceled is a payment Stripe canceled.
 	StripeInvoicePaymentStatusCanceled StripeInvoicePaymentStatus = "Canceled"
@@ -537,7 +540,7 @@ type StripeInvoicePayment struct {
 	Time metav1.Time `json:"time"`
 
 	// Method is how the payment was made or attempted. Unset when Stripe
-	// doesn't say, such as a payment nothing has been tried on yet.
+	// doesn't say.
 	//
 	// +kubebuilder:validation:Optional
 	Method *StripeInvoicePaymentMethod `json:"method,omitempty"`

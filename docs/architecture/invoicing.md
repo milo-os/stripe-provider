@@ -261,16 +261,24 @@ portal's ledger and invoice detail (billing's
 The customer's balance is on its `StripeCustomer`: see
 [Customer balance](#customer-balance).
 
-`status.payments` has one entry per Stripe invoice payment, at most the
-newest 50, oldest first. Only an `Invoice` that's been finalized has any.
+`status.payments` has one entry per Stripe invoice payment that's been
+tried, at most the newest 50, oldest first. Only an `Invoice` that's been
+finalized has any.
+
+Stripe makes an invoice its payment the moment it's finalized, open, before
+anyone has tried to pay. An invoice sent for payment has one, with the
+customer's default card on its PaymentIntent, though nothing will be
+charged. So an open payment is listed only once it's been tried or is under
+way, and an invoice waiting to be paid has none. It appears when it's
+attempted: Stripe's events have the invoice read again.
 
 | Field | From Stripe |
 |---|---|
 | `id` | The invoice payment's ID (`inpay_...`). It keys the list. |
-| `status` | `paid` is `Succeeded` and `canceled` is `Canceled`. An `open` payment is `Failed` when its PaymentIntent is back to `requires_payment_method` after a failed attempt, and `Pending` otherwise. |
+| `status` | `paid` is `Succeeded` and `canceled` is `Canceled`. An `open` payment is `Failed` when its PaymentIntent is back to `requires_payment_method` after a failed attempt. It's `Pending` when the PaymentIntent is `processing`, is waiting on the customer (`requires_action`: to authenticate, or to send a bank transfer), or has a charge. Any other `open` payment was never attempted, and is left out: a PaymentIntent in `requires_payment_method` or `requires_confirmation` with no charge and no error, or a payment with neither a PaymentIntent nor a payment record. |
 | `amount` | `amount_paid` for a `Succeeded` payment, else `amount_requested`. |
 | `time` | When it reached its status: `paid_at`, `canceled_at`, or the failed charge's time. The payment's `created` when Stripe has nothing better. |
-| `method` | `Card` or `BankAccount` (a US bank account) with brand, last four and bank name, from the charge's payment method details. `BankTransfer` is a payment from the customer's cash balance, which a bank transfer they sent funds. `OutOfBand` is a payment record: one made outside Stripe and recorded on the invoice. Anything else is `Other`. Unset on a payment nothing has been tried on. |
+| `method` | `Card` or `BankAccount` (a US bank account) with brand, last four and bank name, from the charge's payment method details. `BankTransfer` is a payment from the customer's cash balance, which a bank transfer they sent funds. `OutOfBand` is a payment record: one made outside Stripe and recorded on the invoice. Anything else is `Other`. Unset when Stripe doesn't say. |
 | `failureReason` | On a `Failed` payment: `Declined`, `InsufficientFunds`, `ExpiredCard`, `AuthenticationRequired` or `ProcessingError`, by the mapping payment method setup uses. Stripe's codes aren't kept. |
 | `reference` | What the payer quoted, to match the payment to a bank statement. For a `BankTransfer`, the reference on the bank transfer that funded it. For an `OutOfBand` payment, the payment record's reference (`processor_details.custom.payment_reference`), else its description. Unset otherwise. |
 

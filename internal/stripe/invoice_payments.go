@@ -68,8 +68,9 @@ type PaymentMethodResult struct {
 // invoicePayments lists an invoice's payments, oldest first. Each comes
 // with what it was paid by in full: its PaymentIntent with its last charge
 // and payment method, or its charge or payment record. So one call says how
-// every payment was made, and why one failed. The links, one per payment in
-// the same order, are for finding what happened to each payment since.
+// every payment was made, and why one failed. A payment nobody has tried
+// is left out: see paymentResult. The links, one per payment in the same
+// order, are for finding what happened to each payment since.
 func (c *Client) invoicePayments(ctx context.Context, id string) ([]PaymentResult, []paymentLink, error) {
 	params := &stripego.InvoicePaymentListParams{Invoice: stripego.String(id)}
 	params.Limit = stripego.Int64(100)
@@ -94,7 +95,10 @@ func (c *Client) invoicePayments(ctx context.Context, id string) ([]PaymentResul
 	out := make([]PaymentResult, 0, len(payments))
 	links := make([]paymentLink, 0, len(payments))
 	for _, p := range payments {
-		res := paymentResult(p)
+		res, ok := paymentResult(p)
+		if !ok {
+			continue
+		}
 		out = append(out, res)
 		links = append(links, linkPayment(p, res))
 	}
@@ -205,10 +209,18 @@ func (c *Client) InvoicesPaidBy(ctx context.Context, paymentIntentID string) ([]
 	return ids, nil
 }
 
-// paymentResult reads one invoice payment. Stripe has an invoice payment
-// open, paid or canceled: an open one whose PaymentIntent's last attempt
-// failed is Failed, and any other open one is Pending.
-func paymentResult(p *stripego.InvoicePayment) PaymentResult {
+// paymentResult reads one invoice payment, and reports false for one to
+// leave out. Stripe has an invoice payment open, paid or canceled.
+//
+// Stripe makes an invoice its payment the moment it's finalized, open,
+// before anyone has tried to pay: an invoice sent for payment has one, with
+// the customer's default card on its PaymentIntent, though nothing will be
+// charged. So an open payment is reported only once it's been tried or is
+// under way: Failed when its PaymentIntent's last attempt failed, Pending
+// when the PaymentIntent is processing, is waiting on the customer, or has
+// a charge. One that was never attempted is left out, and appears when it
+// is: Stripe's events have the invoice read again.
+func paymentResult(p *stripego.InvoicePayment) (PaymentResult, bool) {
 	res := PaymentResult{
 		ID:     p.ID,
 		Status: stripev1alpha1.StripeInvoicePaymentStatusPending,
@@ -246,7 +258,7 @@ func paymentResult(p *stripego.InvoicePayment) PaymentResult {
 		}
 	default:
 		if !lastAttemptFailed(intent) {
-			break
+			return res, underWay(p.Payment, intent, charge)
 		}
 		res.Status = stripev1alpha1.StripeInvoicePaymentStatusFailed
 		failed := charge != nil && charge.Status == stripego.ChargeStatusFailed
@@ -267,7 +279,27 @@ func paymentResult(p *stripego.InvoicePayment) PaymentResult {
 			res.Time = unixTime(charge.Created)
 		}
 	}
-	return res
+	return res, true
+}
+
+// underWay reports whether an open payment whose last attempt didn't fail
+// has been tried or is in flight: it has a charge, its PaymentIntent is
+// processing or waiting on the customer (to authenticate, or to send a
+// bank transfer), or it's a payment record. A PaymentIntent still waiting
+// for a payment method, or to be confirmed, with no charge, is one Stripe
+// made for the invoice and nobody has tried.
+func underWay(pay *stripego.InvoicePaymentPayment, intent *stripego.PaymentIntent, charge *stripego.Charge) bool {
+	if charge != nil {
+		return true
+	}
+	if intent == nil {
+		return pay != nil && pay.PaymentRecord != nil
+	}
+	switch intent.Status {
+	case stripego.PaymentIntentStatusProcessing, stripego.PaymentIntentStatusRequiresAction:
+		return true
+	}
+	return false
 }
 
 // paymentRecordReference is the reference given when a payment made outside

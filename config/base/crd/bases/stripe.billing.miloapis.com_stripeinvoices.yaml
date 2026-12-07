@@ -559,10 +559,12 @@ spec:
               payments:
                 description: |-
                   Payments are the invoice's payments in Stripe, oldest first: one per
-                  Stripe invoice payment, whatever came of it. Stripe retries a failed
-                  charge as the same payment, so one that fails and later succeeds is
-                  one entry whose status changes. Only an Invoice has them. The newest
-                  50 are kept.
+                  Stripe invoice payment that's been tried, whatever came of it. Stripe
+                  retries a failed charge as the same payment, so one that fails and
+                  later succeeds is one entry whose status changes. The payment Stripe
+                  makes for an invoice when it's finalized isn't listed until someone
+                  tries to pay it, so an invoice sent for payment has none while it
+                  waits. Only an Invoice has them. The newest 50 are kept.
                 items:
                   description: StripeInvoicePayment is one Stripe invoice payment.
                   properties:
@@ -589,7 +591,7 @@ spec:
                     method:
                       description: |-
                         Method is how the payment was made or attempted. Unset when Stripe
-                        doesn't say, such as a payment nothing has been tried on yet.
+                        doesn't say.
                       properties:
                         bankName:
                           description: BankName is the bank a bank account is with.

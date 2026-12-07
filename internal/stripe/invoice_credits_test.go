@@ -290,15 +290,12 @@ func TestRetrieveInvoice_BankTransferReference(t *testing.T) {
 		)},
 	}
 	res := retrieveCredits(t, f)
-	if len(res.Payments) != 2 {
-		t.Fatalf("payments = %+v, want two", res.Payments)
+	// The invoice's own payment, for the rest, hasn't been tried.
+	if len(res.Payments) != 1 {
+		t.Fatalf("payments = %+v, want the transfer alone", res.Payments)
 	}
-	waiting, transfer := res.Payments[0], res.Payments[1]
-	if transfer.ID != "inpay_transfer" || transfer.Reference != "HALCYON 1042-0002" {
+	if transfer := res.Payments[0]; transfer.ID != "inpay_transfer" || transfer.Reference != "HALCYON 1042-0002" {
 		t.Errorf("bank transfer = %+v, want the reference of the transfer that funded it", transfer)
-	}
-	if waiting.Reference != "" {
-		t.Errorf("the payment still waiting has reference %q", waiting.Reference)
 	}
 	if n := len(f.find(http.MethodGet, "/v1/customers/cus_1/cash_balance_transactions")); n != 1 {
 		t.Errorf("cash balance read %d times, want once", n)

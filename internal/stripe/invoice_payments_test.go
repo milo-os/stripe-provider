@@ -60,8 +60,8 @@ const (
 	    "latest_charge":{"id":"py_2","object":"charge","status":"succeeded","created":1796090000,"payment_method":"pm_balance",
 	      "payment_method_details":{"type":"customer_balance","customer_balance":{}}}}}}`
 
-	// The invoice's own payment, waiting for the rest: nothing has been
-	// tried on it.
+	// The invoice's own payment, for the rest: nothing has been tried on
+	// it.
 	waitingForTheRest = `{"id":"inpay_default","object":"invoice_payment","status":"open","is_default":true,
 	  "amount_requested":41515,"amount_paid":null,"created":1796083200,
 	  "status_transitions":{"paid_at":null,"canceled_at":null},
@@ -199,9 +199,9 @@ func TestRetrieveInvoice_PartPayment(t *testing.T) {
 	if res.Status != "open" || res.AmountPaid != 20000 || res.AmountRemaining != 41515 {
 		t.Errorf("invoice = %+v, want it open with 200.00 paid", res)
 	}
+	// The invoice's own payment, for the rest, is left out: nobody has
+	// tried to pay it yet.
 	want := []PaymentResult{
-		// Nothing has been tried on it, so nothing says how it'll be paid.
-		{ID: "inpay_default", Status: stripev1alpha1.StripeInvoicePaymentStatusPending, Amount: 41515, Time: unix(1796083200)},
 		{
 			ID: "inpay_transfer", Status: stripev1alpha1.StripeInvoicePaymentStatusSucceeded, Amount: 20000, Time: unix(1796090000),
 			Method: &PaymentMethodResult{Type: stripev1alpha1.StripeInvoicePaymentMethodBankTransfer, PaymentMethodID: "pm_balance"},
@@ -209,6 +209,150 @@ func TestRetrieveInvoice_PartPayment(t *testing.T) {
 	}
 	if !reflect.DeepEqual(res.Payments, want) {
 		t.Errorf("payments = %+v, want %+v", res.Payments, want)
+	}
+}
+
+// openPayment is the payment Stripe makes for an invoice when it's
+// finalized, still open, with its PaymentIntent as given.
+func openPayment(intent string) string {
+	return `{"id":"inpay_default","object":"invoice_payment","status":"open","is_default":true,
+	  "amount_requested":250000,"amount_paid":null,"created":1796083200,
+	  "status_transitions":{"paid_at":null,"canceled_at":null},
+	  "payment":{"type":"payment_intent","payment_intent":` + intent + `}}`
+}
+
+const defaultCard = `{"id":"pm_visa","object":"payment_method","type":"card","card":{"brand":"visa","last4":"4242"}}`
+
+func TestRetrieveInvoice_OpenPayments(t *testing.T) {
+	card := &PaymentMethodResult{
+		Type: stripev1alpha1.StripeInvoicePaymentMethodCard, Brand: "visa", Last4: "4242", PaymentMethodID: "pm_visa",
+	}
+	pending := func(method *PaymentMethodResult) []PaymentResult {
+		return []PaymentResult{{
+			ID: "inpay_default", Status: stripev1alpha1.StripeInvoicePaymentStatusPending, Amount: 250000,
+			Time: unix(1796083200), Method: method,
+		}}
+	}
+	for _, tc := range []struct {
+		name, payment string
+		want          []PaymentResult
+	}{
+		{
+			// As Stripe has an invoice sent for payment: its PaymentIntent
+			// holds the customer's default card, and nothing is charged.
+			name: "sent for payment, never attempted",
+			payment: openPayment(`{"id":"pi_1","object":"payment_intent","status":"requires_confirmation",
+			  "latest_charge":null,"last_payment_error":null,"payment_method":` + defaultCard + `}`),
+		},
+		{
+			name: "never attempted, with no payment method",
+			payment: openPayment(`{"id":"pi_1","object":"payment_intent","status":"requires_payment_method",
+			  "latest_charge":null,"last_payment_error":null,"payment_method":null}`),
+		},
+		{
+			name: "no PaymentIntent and no payment record",
+			payment: `{"id":"inpay_default","object":"invoice_payment","status":"open","amount_requested":250000,"created":1796083200,
+			  "payment":{"type":"payment_intent","payment_intent":null}}`,
+		},
+		{
+			// The card's bank wants the customer to authenticate.
+			name: "waiting on the customer to authenticate",
+			payment: openPayment(`{"id":"pi_1","object":"payment_intent","status":"requires_action",
+			  "latest_charge":null,"last_payment_error":null,"payment_method":` + defaultCard + `,
+			  "next_action":{"type":"use_stripe_sdk"}}`),
+			want: pending(card),
+		},
+		{
+			// The customer chose to pay by bank transfer and hasn't sent it.
+			name: "waiting on the customer's bank transfer",
+			payment: openPayment(`{"id":"pi_1","object":"payment_intent","status":"requires_action",
+			  "latest_charge":null,"last_payment_error":null,
+			  "payment_method":{"id":"pm_balance","object":"payment_method","type":"customer_balance","customer_balance":{}},
+			  "next_action":{"type":"display_bank_transfer_instructions"}}`),
+			want: pending(&PaymentMethodResult{Type: stripev1alpha1.StripeInvoicePaymentMethodBankTransfer, PaymentMethodID: "pm_balance"}),
+		},
+		{
+			// A bank debit takes days to clear.
+			name: "processing",
+			payment: openPayment(`{"id":"pi_1","object":"payment_intent","status":"processing","last_payment_error":null,
+			  "latest_charge":{"id":"py_1","object":"charge","status":"pending","created":1796084000,"payment_method":"pm_bank",
+			    "payment_method_details":{"type":"us_bank_account","us_bank_account":{"bank_name":"STRIPE TEST BANK","last4":"6789"}}}}`),
+			want: pending(&PaymentMethodResult{
+				Type: stripev1alpha1.StripeInvoicePaymentMethodBankAccount, BankName: "STRIPE TEST BANK", Last4: "6789", PaymentMethodID: "pm_bank",
+			}),
+		},
+		{
+			name: "processing, before Stripe has made the charge",
+			payment: openPayment(`{"id":"pi_1","object":"payment_intent","status":"processing",
+			  "latest_charge":null,"last_payment_error":null,"payment_method":` + defaultCard + `}`),
+			want: pending(card),
+		},
+		{
+			// Authorized and not yet captured: a charge exists.
+			name: "charged, whatever the PaymentIntent is waiting for",
+			payment: openPayment(`{"id":"pi_1","object":"payment_intent","status":"requires_capture","last_payment_error":null,
+			  "latest_charge":{"id":"ch_1","object":"charge","status":"succeeded","created":1796084000,"payment_method":"pm_visa",
+			    "payment_method_details":{"type":"card","card":{"brand":"visa","last4":"4242"}}}}`),
+			want: pending(card),
+		},
+		{
+			name: "a failed attempt",
+			payment: openPayment(`{"id":"pi_1","object":"payment_intent","status":"requires_payment_method","payment_method":null,
+			  "last_payment_error":{"type":"card_error","code":"card_declined","decline_code":"insufficient_funds","charge":"ch_0",
+			    "payment_method":` + defaultCard + `},
+			  "latest_charge":{"id":"ch_0","object":"charge","status":"failed","created":1796084100,"payment_method":"pm_visa",
+			    "failure_code":"card_declined","payment_method_details":{"type":"card","card":{"brand":"visa","last4":"4242"}}}}`),
+			want: []PaymentResult{{
+				ID: "inpay_default", Status: stripev1alpha1.StripeInvoicePaymentStatusFailed, Amount: 250000,
+				Time: unix(1796084100), Method: card, FailureReason: billingv1alpha1.DeclineReasonInsufficientFunds,
+			}},
+		},
+		{
+			// Declined before any charge was made.
+			name: "a failed attempt with no charge",
+			payment: openPayment(`{"id":"pi_1","object":"payment_intent","status":"requires_payment_method","payment_method":null,
+			  "latest_charge":null,
+			  "last_payment_error":{"type":"card_error","code":"expired_card","payment_method":` + defaultCard + `}}`),
+			want: []PaymentResult{{
+				ID: "inpay_default", Status: stripev1alpha1.StripeInvoicePaymentStatusFailed, Amount: 250000,
+				Time: unix(1796083200), Method: card, FailureReason: billingv1alpha1.DeclineReasonExpiredCard,
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, f := retrievePayments(t, `{"id":"in_1","object":"invoice","status":"open","customer":"cus_1",
+			  "collection_method":"send_invoice","amount_remaining":250000}`, tc.payment)
+			if len(res.Payments) != len(tc.want) || (len(tc.want) > 0 && !reflect.DeepEqual(res.Payments, tc.want)) {
+				t.Errorf("payments = %+v, want %+v", res.Payments, tc.want)
+			}
+			// A transfer that hasn't come has no reference to look for.
+			if n := len(f.find(http.MethodGet, "/v1/customers/cus_1/cash_balance_transactions")); n != 0 {
+				t.Errorf("cash balance read %d times for a payment that isn't paid", n)
+			}
+		})
+	}
+}
+
+func TestRetrieveInvoice_APaymentLeftOutAppearsOnceItIsAttempted(t *testing.T) {
+	sent := `{"id":"in_1","object":"invoice","status":"open","collection_method":"send_invoice","amount_remaining":61515}`
+	never := `{"id":"inpay_card","object":"invoice_payment","status":"open","is_default":true,
+	  "amount_requested":61515,"amount_paid":null,"created":1796083200,
+	  "payment":{"type":"payment_intent","payment_intent":{"id":"pi_1","object":"payment_intent","status":"requires_confirmation",
+	    "latest_charge":null,"last_payment_error":null,"payment_method":` + defaultCard + `}}}`
+	res, _ := retrievePayments(t, sent, never)
+	if len(res.Payments) != 0 {
+		t.Fatalf("payments = %+v, want none while the invoice waits to be paid", res.Payments)
+	}
+
+	// The customer's card is declined, then goes through: the same Stripe
+	// payment, read again on each of Stripe's events.
+	res, _ = retrievePayments(t, sent, declinedCard)
+	if len(res.Payments) != 1 || res.Payments[0].ID != "inpay_card" || res.Payments[0].Status != stripev1alpha1.StripeInvoicePaymentStatusFailed {
+		t.Errorf("after a decline: payments = %+v, want the one payment Failed", res.Payments)
+	}
+	res, _ = retrievePayments(t, `{"id":"in_1","object":"invoice","status":"paid","amount_paid":61515}`, paidByCard)
+	if len(res.Payments) != 1 || res.Payments[0].ID != "inpay_card" || res.Payments[0].Status != stripev1alpha1.StripeInvoicePaymentStatusSucceeded {
+		t.Errorf("once paid: payments = %+v, want the one payment Succeeded", res.Payments)
 	}
 }
 
