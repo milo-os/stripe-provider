@@ -36,8 +36,9 @@ type fakeInvoices struct {
 	// invoice with none.
 	payments string
 	// gets are the bodies of other GETs, by path: a list's by its path
-	// alone, or by its path and the charge it's asked for, as in
-	// "/v1/refunds?charge=ch_1". A list that isn't here is empty.
+	// alone, or by its path and the charge or invoice it's asked for, as
+	// in "/v1/refunds?charge=ch_1" and "/v1/credit_notes?invoice=in_2". A
+	// list that isn't here is empty.
 	gets map[string]string
 	// coupons are the coupon IDs that exist.
 	coupons map[string]bool
@@ -81,9 +82,17 @@ func (f *fakeInvoices) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if r.Method == http.MethodGet {
-		byCharge := r.URL.Path + "?charge=" + form.Get("charge")
-		for _, key := range []string{byCharge, r.URL.Path} {
-			if body, ok := f.gets[key]; ok && (key == byCharge) == (form.Get("charge") != "") {
+		var keys []string
+		if charge := form.Get("charge"); charge != "" {
+			keys = append(keys, r.URL.Path+"?charge="+charge)
+		} else {
+			if invoice := form.Get("invoice"); invoice != "" {
+				keys = append(keys, r.URL.Path+"?invoice="+invoice)
+			}
+			keys = append(keys, r.URL.Path)
+		}
+		for _, key := range keys {
+			if body, ok := f.gets[key]; ok {
 				_, _ = w.Write([]byte(body))
 				return
 			}

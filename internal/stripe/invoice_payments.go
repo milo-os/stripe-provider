@@ -51,6 +51,11 @@ type paymentLink struct {
 	// refunded and disputed say whether the charge has been refunded at
 	// all, and whether a dispute was opened on it.
 	refunded, disputed bool
+	// wholeCharge is true when everything the charge took went to this
+	// invoice, so what's refunded or disputed on the charge is this
+	// invoice's alone. A PaymentIntent can pay several invoices, each
+	// taking a share: then it's false for all of them.
+	wholeCharge bool
 	// fromCashBalance is a paid payment taken from the customer's cash
 	// balance.
 	fromCashBalance bool
@@ -112,8 +117,14 @@ func linkPayment(p *stripego.InvoicePayment, res PaymentResult) paymentLink {
 		return link
 	}
 	charge := p.Payment.Charge
+	// received is all the money the payment took, for whatever it paid.
+	var received int64
+	if charge != nil {
+		received = charge.AmountCaptured
+	}
 	if intent := p.Payment.PaymentIntent; intent != nil {
 		link.intentID = intent.ID
+		received = intent.AmountReceived
 		if intent.LatestCharge != nil {
 			charge = intent.LatestCharge
 		}
@@ -126,6 +137,10 @@ func linkPayment(p *stripego.InvoicePayment, res PaymentResult) paymentLink {
 		link.chargeID = charge.ID
 		link.refunded = charge.AmountRefunded > 0 || charge.Refunded
 		link.disputed = charge.Disputed
+		// The invoice payment's amount paid is this invoice's share of
+		// what was received. Anything less than all of it went somewhere
+		// else: to another invoice, or to none.
+		link.wholeCharge = p.Status == invoicePaymentPaid && p.AmountPaid > 0 && p.AmountPaid == received
 	}
 	link.fromCashBalance = res.Status == stripev1alpha1.StripeInvoicePaymentStatusSucceeded &&
 		res.Method != nil && res.Method.Type == stripev1alpha1.StripeInvoicePaymentMethodBankTransfer

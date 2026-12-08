@@ -36,6 +36,8 @@ type CreditNoteResult struct {
 type RefundResult struct {
 	ID     string
 	Status stripev1alpha1.StripeInvoiceRefundStatus
+	// Amount is this invoice's part of the refund: what its credit notes
+	// give it, or all of it when the charge paid this invoice alone.
 	Amount int64
 	// Time is when the refund was made: Stripe keeps no time for when it
 	// reached its status.
@@ -73,6 +75,18 @@ type DisputeResult struct {
 // each payment's charge, in a call each for the charges Stripe marks as
 // refunded or disputed. An invoice nobody has refunded or disputed costs
 // only the credit notes.
+//
+// Stripe keeps refunds and disputes against the charge, not the invoice,
+// and one charge can pay several invoices. So each is reported for this
+// invoice only as far as it's known to be this invoice's:
+//
+//   - A refund one of the invoice's credit notes lists is reported at the
+//     amount the credit note gives it, which is this invoice's part: a
+//     refund can be split between credit notes on different invoices.
+//   - Any other refund, and every dispute, is reported, in full, only when
+//     the charge paid this invoice and nothing else. On a charge shared
+//     with another invoice Stripe doesn't say whose it is, so it's left
+//     out of both rather than counted on both.
 func (c *Client) invoiceCredits(ctx context.Context, invoiceID string, links []paymentLink) ([]CreditNoteResult, []RefundResult, []DisputeResult, error) {
 	paymentOf := map[string]string{}
 	for _, l := range links {
@@ -88,10 +102,17 @@ func (c *Client) invoiceCredits(ctx context.Context, invoiceID string, links []p
 		return nil, nil, nil, err
 	}
 	var noteResults []CreditNoteResult
-	// noteOf is the credit note that lists each refund; stripeRefunds are
-	// the refunds themselves, by ID.
+	// noteOf is the first credit note that lists each refund, and credited
+	// is how much of the refund this invoice's credit notes give it
+	// between them. stripeRefunds are the refunds themselves, by ID, and
+	// ours are the ones found on a charge that paid this invoice alone.
 	noteOf := map[string]*CreditNoteResult{}
+	credited := map[string]int64{}
 	stripeRefunds := map[string]*stripego.Refund{}
+	ours := map[string]bool{}
+	// unread counts the refunds a credit note lists that Stripe didn't
+	// return in full, to be found on their charge.
+	unread := 0
 	var refunds []RefundResult
 	for _, n := range notes {
 		noteResults = append(noteResults, creditNoteResult(n))
@@ -116,9 +137,12 @@ func (c *Client) invoiceCredits(ctx context.Context, invoiceID string, links []p
 				if _, ok := noteOf[r.Refund.ID]; !ok {
 					noteOf[r.Refund.ID] = note
 				}
+				credited[r.Refund.ID] += r.AmountRefunded
 				// Only the ID when Stripe didn't return the refund in full.
 				if r.Refund.Object != "" {
 					stripeRefunds[r.Refund.ID] = r.Refund
+				} else {
+					unread++
 				}
 			}
 		}
@@ -135,7 +159,9 @@ func (c *Client) invoiceCredits(ctx context.Context, invoiceID string, links []p
 		if l.chargeID == "" {
 			continue
 		}
-		if l.refunded {
+		// A shared charge's refunds are read only to find one a credit
+		// note lists, and its disputes not at all.
+		if l.refunded && (l.wholeCharge || unread > 0) {
 			params := &stripego.RefundListParams{Charge: stripego.String(l.chargeID)}
 			params.Limit = stripego.Int64(100)
 			for r, err := range c.api.V1Refunds.List(ctx, params).All(ctx) {
@@ -143,9 +169,10 @@ func (c *Client) invoiceCredits(ctx context.Context, invoiceID string, links []p
 					return nil, nil, nil, fmt.Errorf("listing refunds of Stripe charge %s: %w", l.chargeID, err)
 				}
 				stripeRefunds[r.ID] = r
+				ours[r.ID] = l.wholeCharge
 			}
 		}
-		if l.disputed {
+		if l.disputed && l.wholeCharge {
 			params := &stripego.DisputeListParams{Charge: stripego.String(l.chargeID)}
 			params.Limit = stripego.Int64(100)
 			for d, err := range c.api.V1Disputes.List(ctx, params).All(ctx) {
@@ -158,8 +185,17 @@ func (c *Client) invoiceCredits(ctx context.Context, invoiceID string, links []p
 	}
 
 	for _, r := range stripeRefunds {
+		amount := credited[r.ID]
+		if amount == 0 {
+			// No credit note of this invoice's says how much of it is this
+			// invoice's: it is only if the whole charge was.
+			if !ours[r.ID] {
+				continue
+			}
+			amount = r.Amount
+		}
 		res := RefundResult{
-			ID: r.ID, Status: refundStatus(r.Status), Amount: r.Amount, Time: unixTime(r.Created),
+			ID: r.ID, Status: refundStatus(r.Status), Amount: amount, Time: unixTime(r.Created),
 			Reason: stripev1alpha1.StripeInvoiceCreditReasonOther,
 		}
 		if r.Charge != nil {

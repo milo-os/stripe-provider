@@ -359,7 +359,9 @@ type StripeInvoiceStatus struct {
 	// Refunds are the refunds of the invoice's payments, oldest first,
 	// whether or not a credit note was issued with them. A credit note
 	// settled outside Stripe is listed as a refund too, so the money that
-	// left shows. The newest 50 are kept.
+	// left shows. A refund of a charge that paid more than this invoice is
+	// listed only if one of the invoice's credit notes names it, at the
+	// amount that credit note gives it. The newest 50 are kept.
 	//
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MaxItems=50
@@ -368,8 +370,9 @@ type StripeInvoiceStatus struct {
 	Refunds []StripeInvoiceRefund `json:"refunds,omitempty"`
 
 	// Disputes are the disputes and inquiries the customer's bank opened
-	// against the invoice's payments, oldest first. The newest 20 are
-	// kept.
+	// against the invoice's payments, oldest first. A dispute of a charge
+	// that paid more than this invoice isn't listed: Stripe doesn't say
+	// how much of it is this invoice's. The newest 20 are kept.
 	//
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MaxItems=20
@@ -701,7 +704,9 @@ type StripeInvoiceRefund struct {
 	// +kubebuilder:validation:Required
 	Status StripeInvoiceRefundStatus `json:"status"`
 
-	// Amount is what was returned.
+	// Amount is what was returned from this invoice: the part of the
+	// refund its credit notes give it, else the whole refund when the
+	// charge paid this invoice alone.
 	//
 	// +kubebuilder:validation:Required
 	Amount string `json:"amount"`

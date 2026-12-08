@@ -357,13 +357,35 @@ a `credit_note` transaction on the customer's balance, and the amount
 settled outside Stripe is reported as a refund too.
 
 `status.refunds` has the refunds of the invoice's payments, at most the
-newest 50, oldest first.
+newest 50, oldest first, each at the amount that is this invoice's.
+
+Stripe keeps a refund, and a dispute, against the charge, not the invoice,
+and one charge can pay several invoices: a PaymentIntent attached to more
+than one, each taking a share. So a refund or dispute is reported on an
+invoice only as far as it's known to be that invoice's:
+
+- A refund one of the invoice's credit notes lists is reported at the
+  amount the credit note gives it (`refunds[].amount_refunded`), added up
+  when more than one of the invoice's credit notes lists it. A refund can
+  be split between credit notes on different invoices, and each invoice
+  then reports its own part.
+- Any other refund, and every dispute, is reported, in full, only when the
+  charge paid this invoice and nothing else: the invoice payment's
+  `amount_paid` is all the PaymentIntent received (`amount_received`), or
+  all the charge captured when there's no PaymentIntent.
+- On a charge that paid more than this invoice, a refund no credit note
+  lists and a dispute are left out. Stripe doesn't say which invoice they
+  belong to, and listing them on each would count them once per invoice.
+  They're on the charge in Stripe, and on no `StripeInvoice`.
+
+The two invoices' statuses therefore never add up to more than the charge
+was refunded or disputed for. They can add up to less.
 
 | Field | From Stripe |
 |---|---|
 | `id` | The refund's ID. |
 | `status` | `succeeded`, `failed` and `canceled` as they are. `pending` and `requires_action` are `Pending`. |
-| `amount` | Its amount. |
+| `amount` | This invoice's part of it: what its credit notes give it, else the refund's whole amount on a charge that paid this invoice alone. |
 | `time` | `created`. Stripe keeps no time for when a refund succeeded or failed. |
 | `paymentId` | The entry in `payments` whose charge was refunded. |
 | `creditNoteId` | The credit note whose `refunds` lists it. Unset for a refund made without one, which leaves the invoice as charged. |
@@ -379,7 +401,10 @@ Two kinds of entry aren't Stripe refunds:
   record's payment as its `paymentId`.
 
 `status.disputes` has the disputes on the charges of the invoice's
-payments, at most the newest 20, oldest first.
+payments, at most the newest 20, oldest first. A dispute is listed only
+when its charge paid this invoice and nothing else, as above: Stripe
+disputes a charge, and nothing says how much of a shared one is each
+invoice's.
 
 | Field | From Stripe |
 |---|---|
@@ -523,7 +548,9 @@ Reconciles `StripeInvoice`s with `purpose: Invoice`. On each pass:
    Only an invoice something has happened to costs more: one call for the
    refunds of each charge Stripe marks as refunded, one for the disputes
    of each charge it marks as disputed, and one for the customer's cash
-   balance transactions when a payment was made from them. An invoice
+   balance transactions when a payment was made from them. A charge that
+   paid more than this invoice isn't read for either: nothing on it could
+   be reported. An invoice
    with more than ten lines also has its lines listed.
 
 A `StripeInvoice` deleted before finalization deletes its Stripe draft

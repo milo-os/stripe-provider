@@ -25,7 +25,23 @@ func cardPayment(chargeFields string) string {
 	  "amount_requested":61515,"amount_paid":61515,"created":1796083200,
 	  "status_transitions":{"paid_at":1796086800,"canceled_at":null},
 	  "payment":{"type":"payment_intent","payment_intent":{"id":"pi_1","object":"payment_intent","status":"succeeded",
+	    "amount":61515,"amount_received":61515,
 	    "latest_charge":{"id":"ch_1","object":"charge","status":"succeeded","created":1796086800,"payment_method":"pm_visa",
+	      "amount":61515,"amount_captured":61515,
+	      "payment_method_details":{"type":"card","card":{"brand":"visa","last4":"4242"}},` + chargeFields + `}}}}`
+}
+
+// sharedPayment is one invoice's payment out of a charge of 1,000.00,
+// ch_1, that paid two invoices: the invoice's share is paid, of the
+// 100000 the PaymentIntent received.
+func sharedPayment(id string, paid int64, chargeFields string) string {
+	return `{"id":"` + id + `","object":"invoice_payment","status":"paid","is_default":false,
+	  "amount_requested":` + itoa(paid) + `,"amount_paid":` + itoa(paid) + `,"created":1796083200,
+	  "status_transitions":{"paid_at":1796086800,"canceled_at":null},
+	  "payment":{"type":"payment_intent","payment_intent":{"id":"pi_1","object":"payment_intent","status":"succeeded",
+	    "amount":100000,"amount_received":100000,
+	    "latest_charge":{"id":"ch_1","object":"charge","status":"succeeded","created":1796086800,"payment_method":"pm_visa",
+	      "amount":100000,"amount_captured":100000,
 	      "payment_method_details":{"type":"card","card":{"brand":"visa","last4":"4242"}},` + chargeFields + `}}}}`
 }
 
@@ -117,6 +133,130 @@ func TestRetrieveInvoice_CreditNoteRefunded(t *testing.T) {
 	}
 	if len(f.requests) != 4 || len(f.find(http.MethodGet, "/v1/disputes")) != 0 {
 		t.Errorf("made %d Stripe calls, want 4 and none for disputes: %v", len(f.requests), f.requests)
+	}
+}
+
+func TestRetrieveInvoice_AChargeThatPaidTwoInvoices(t *testing.T) {
+	// One charge of 1,000.00 paid two invoices, 600.00 of in_1 and 400.00
+	// of in_2. Stripe keeps a refund and a dispute against the charge.
+	const (
+		refunded = `"amount_refunded":30000,"refunded":false,"disputed":true`
+		refund   = `{"id":"re_1","object":"refund","status":"succeeded","amount":30000,"created":1796200000,
+		  "charge":"ch_1","payment_intent":"pi_1","reason":"requested_by_customer"}`
+		dispute = `{"id":"dp_1","object":"dispute","status":"needs_response","amount":100000,"created":1796600000,
+		  "charge":"ch_1","payment_intent":"pi_1","reason":"fraudulent","balance_transactions":[]}`
+	)
+	// creditNote is a credit note that gives the refund the amount as its
+	// part of it.
+	creditNote := func(id string, amount int64) string {
+		return `{"id":"` + id + `","object":"credit_note","number":"` + id + `","status":"issued","type":"post_payment",
+		  "total":` + itoa(amount) + `,"created":1796200000,"reason":"order_change",
+		  "refunds":[{"amount_refunded":` + itoa(amount) + `,"type":"refund","refund":` + refund + `}]}`
+	}
+	shared := func(creditNotes map[string]string) *fakeInvoices {
+		f := &fakeInvoices{
+			invoice: `{"id":"in_1","object":"invoice","status":"paid","customer":"cus_1","amount_paid":60000}`,
+			gets: map[string]string{
+				"/v1/invoices/in_2":                 `{"id":"in_2","object":"invoice","status":"paid","customer":"cus_1","amount_paid":40000}`,
+				"/v1/invoice_payments?invoice=in_1": listOf(sharedPayment("inpay_a", 60000, refunded)),
+				"/v1/invoice_payments?invoice=in_2": listOf(sharedPayment("inpay_b", 40000, refunded)),
+				"/v1/refunds?charge=ch_1":           listOf(refund),
+				"/v1/disputes?charge=ch_1":          listOf(dispute),
+			},
+		}
+		for invoice, note := range creditNotes {
+			f.gets["/v1/credit_notes?invoice="+invoice] = listOf(note)
+		}
+		return f
+	}
+	read := func(t *testing.T, f *fakeInvoices) (first, second *InvoiceResult) {
+		t.Helper()
+		client := newInvoicesClient(t, f)
+		var err error
+		if first, err = client.RetrieveInvoice(context.Background(), "in_1"); err != nil {
+			t.Fatalf("RetrieveInvoice in_1: %v", err)
+		}
+		if second, err = client.RetrieveInvoice(context.Background(), "in_2"); err != nil {
+			t.Fatalf("RetrieveInvoice in_2: %v", err)
+		}
+		if len(first.Payments) != 1 || first.Payments[0].Amount != 60000 || len(second.Payments) != 1 || second.Payments[0].Amount != 40000 {
+			t.Fatalf("payments = %+v and %+v, want each invoice's share of the charge", first.Payments, second.Payments)
+		}
+		return first, second
+	}
+	refundedOn := func(invoices ...*InvoiceResult) (total int64) {
+		for _, inv := range invoices {
+			for _, r := range inv.Refunds {
+				total += r.Amount
+			}
+		}
+		return total
+	}
+
+	t.Run("a refund and a dispute on the charge are neither invoice's", func(t *testing.T) {
+		f := shared(nil)
+		first, second := read(t, f)
+		// Stripe doesn't say which invoice the 300.00 was returned from,
+		// or which is disputed: counting them on both would count the
+		// refund twice and dispute 2,000.00 of a 1,000.00 charge.
+		for _, inv := range []*InvoiceResult{first, second} {
+			if len(inv.Refunds) != 0 || len(inv.Disputes) != 0 {
+				t.Errorf("invoice %s reports refunds %+v and disputes %+v of a charge it shares", inv.ID, inv.Refunds, inv.Disputes)
+			}
+		}
+		if got := refundedOn(first, second); got > 30000 {
+			t.Errorf("the two invoices report %d refunded between them, of a refund of 30000", got)
+		}
+		// Nothing would be done with them, so they aren't read.
+		if n := len(f.find(http.MethodGet, "/v1/refunds")) + len(f.find(http.MethodGet, "/v1/disputes")); n != 0 {
+			t.Errorf("read a shared charge's refunds and disputes %d times", n)
+		}
+	})
+
+	t.Run("a credit note says how much of the refund is its invoice's", func(t *testing.T) {
+		// in_1's credit note takes 200.00 of the 300.00 refund.
+		first, second := read(t, shared(map[string]string{"in_1": creditNote("cn_a", 20000)}))
+		want := []RefundResult{{
+			ID: "re_1", Status: stripev1alpha1.StripeInvoiceRefundStatusSucceeded, Amount: 20000, Time: unix(1796200000),
+			PaymentID: "inpay_a", CreditNoteID: "cn_a", Reason: stripev1alpha1.StripeInvoiceCreditReasonRequestedByCustomer,
+		}}
+		if !reflect.DeepEqual(first.Refunds, want) {
+			t.Errorf("in_1 refunds = %+v, want %+v: the credit note's amount, not the refund's", first.Refunds, want)
+		}
+		if len(second.Refunds) != 0 {
+			t.Errorf("in_2 refunds = %+v, want none: no credit note of its lists the refund", second.Refunds)
+		}
+		if len(first.Disputes) != 0 || len(second.Disputes) != 0 {
+			t.Errorf("disputes = %+v and %+v, want none", first.Disputes, second.Disputes)
+		}
+	})
+
+	t.Run("credit notes on both invoices split the refund between them", func(t *testing.T) {
+		first, second := read(t, shared(map[string]string{"in_1": creditNote("cn_a", 20000), "in_2": creditNote("cn_b", 10000)}))
+		if len(first.Refunds) != 1 || first.Refunds[0].Amount != 20000 || first.Refunds[0].PaymentID != "inpay_a" ||
+			len(second.Refunds) != 1 || second.Refunds[0].Amount != 10000 || second.Refunds[0].PaymentID != "inpay_b" {
+			t.Errorf("refunds = %+v and %+v, want 20000 on in_1 and 10000 on in_2", first.Refunds, second.Refunds)
+		}
+		if got := refundedOn(first, second); got != 30000 {
+			t.Errorf("the two invoices report %d refunded between them, want the refund's 30000", got)
+		}
+	})
+}
+
+func TestRetrieveInvoice_AChargeForMoreThanItsInvoice(t *testing.T) {
+	// One invoice, paid 400.00 out of a charge of 1,000.00: the rest of
+	// the charge paid no invoice. A refund of the charge may be of that.
+	f := &fakeInvoices{
+		invoice:  `{"id":"in_1","object":"invoice","status":"paid","customer":"cus_1","amount_paid":40000}`,
+		payments: listOf(sharedPayment("inpay_a", 40000, `"amount_refunded":30000,"refunded":false,"disputed":true`)),
+		gets: map[string]string{
+			"/v1/refunds?charge=ch_1":  listOf(refundToCard),
+			"/v1/disputes?charge=ch_1": listOf(`{"id":"dp_1","object":"dispute","status":"lost","amount":100000,"created":1796600000}`),
+		},
+	}
+	res := retrieveCredits(t, f)
+	if len(res.Refunds) != 0 || len(res.Disputes) != 0 {
+		t.Errorf("refunds %+v and disputes %+v, want none: the charge isn't this invoice's alone", res.Refunds, res.Disputes)
 	}
 }
 
