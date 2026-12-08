@@ -226,6 +226,7 @@ func (r *StripeInvoiceReconciler) invoiceDraft(ctx context.Context, inv *stripev
 		if err := r.setCollection(ctx, inv, draft); err != nil {
 			return nil, nil, err
 		}
+		draft.Description = inv.Spec.Memo
 		if src := inv.Spec.Source; src != nil && src.System == stripev1alpha1.StripeInvoiceSourceOpenMeter {
 			draft.Metadata[stripeinternal.MetadataOpenMeterInvoiceID] = src.InvoiceID
 		}
