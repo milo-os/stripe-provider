@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -577,7 +578,7 @@ var _ = Describe("StripeInvoice", func() {
 			Expect(stripe.drafts[2].DaysUntilDue).To(Equal(int64(45)))
 		})
 
-It("issues an invoice due on its own days, or the account's net days without them", func() {
+		It("issues an invoice due on its own days, or the account's net days without them", func() {
 			readyCustomer("massive-dynamic")
 			readyProduct("rack-z9")
 			ba := &billingv1alpha1.BillingAccount{
@@ -618,7 +619,7 @@ It("issues an invoice due on its own days, or the account's net days without the
 			Expect(terms.Status.DueDate.UTC()).To(Equal(time.Date(2027, 1, 31, 0, 0, 0, 0, time.UTC)))
 		})
 
-				It("charges an account paying by card, whatever the invoice's due days", func() {
+		It("charges an account paying by card, whatever the invoice's due days", func() {
 			readyCustomer("pied-piper")
 			readyProduct("rack-w8")
 			ba := &billingv1alpha1.BillingAccount{
@@ -635,6 +636,32 @@ It("issues an invoice due on its own days, or the account's net days without the
 			Expect(stripe.drafts).To(HaveLen(1))
 			Expect(stripe.drafts[0].CollectionMethod).To(Equal(stripeinternal.CollectionChargeAutomatically))
 			Expect(stripe.drafts[0].DaysUntilDue).To(BeZero())
+		})
+
+		It("prints the invoice's memo, and keeps it in step until it's finalized", func() {
+			readyCustomer("aperture")
+			readyProduct("rack-m1")
+			inv := realInvoice("memo", "aperture", "rack-m1")
+			inv.Spec.Memo = "Year 1 of 3, per order form 2026-118"
+			Expect(k8sClient.Create(ctx, inv)).To(Succeed())
+			_, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stripe.drafts).To(HaveLen(1))
+			Expect(stripe.drafts[0].Description).To(Equal("Year 1 of 3, per order form 2026-118"))
+
+			got := get(inv)
+			got.Spec.Memo = "Year 2 of 3"
+			Expect(k8sClient.Update(ctx, got)).To(Succeed())
+			_, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stripe.drafts).To(HaveLen(2))
+			Expect(stripe.drafts[1].Description).To(Equal("Year 2 of 3"))
+		})
+
+		It("refuses a memo longer than Stripe takes", func() {
+			bad := realInvoice("long-memo", "aperture", "rack-m1")
+			bad.Spec.Memo = strings.Repeat("x", 501)
+			Expect(k8sClient.Create(ctx, bad)).NotTo(Succeed())
 		})
 
 		It("refuses due days outside 1 to 365", func() {
