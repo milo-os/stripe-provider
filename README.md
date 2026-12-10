@@ -40,7 +40,15 @@ settings on every line. See
 - **StripePaymentMethod controller** — ensures a Stripe `Customer` for
   the billing account, creates a `SetupIntent`, writes `clientSecret`
   onto `StripePaymentMethod.status.setupIntent`, then projects normalized
-  details onto `PaymentMethod.status` once confirmation arrives.
+  details onto `PaymentMethod.status` once confirmation arrives. For a
+  payment method with `spec.collection: Hosted` it opens a Stripe Checkout
+  session in setup mode instead (billing address required), writes the
+  session's link to the billing `PaymentMethodSetupLink` of the same name,
+  and replaces the session before it expires. The session's SetupIntent
+  finishes through the same webhooks. Hosted collection needs
+  `spec.hostedSetup` on the `StripeProviderConfig`, the pages Checkout
+  returns people to; without it, Hosted payment methods fail with
+  `HostedCollectionUnsupported`.
 - **BillingAccount controller** — keeps the account's Stripe `Customer`
   in sync with the `BillingAccount`, and creates it, with its
   `StripeCustomer`, once the account has a payment method or billing

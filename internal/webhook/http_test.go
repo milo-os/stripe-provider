@@ -266,3 +266,71 @@ func TestHandleSetupIntentFailed_PropagatesToPaymentMethod(t *testing.T) {
 		t.Errorf("InstrumentReady reason: want card_declined, got %q", ready.Reason)
 	}
 }
+
+// On a hosted Checkout page the person sees a decline and can try another
+// card on the same page, so a failed attempt must leave the payment method
+// waiting rather than fail it.
+func TestHandleSetupIntentFailed_HostedPageLeavesPaymentMethodWaiting(t *testing.T) {
+	ns := "default"
+	pmName := "pm-hosted"
+	pm := &billingv1alpha1.PaymentMethod{
+		ObjectMeta: metav1.ObjectMeta{Name: pmName, Namespace: ns},
+		Spec: billingv1alpha1.PaymentMethodSpec{
+			BillingAccountRef: billingv1alpha1.BillingAccountRef{Name: "ba-hosted"},
+			DisplayName:       "Card",
+			Collection:        billingv1alpha1.PaymentMethodCollectionHosted,
+		},
+		Status: billingv1alpha1.PaymentMethodStatus{Phase: billingv1alpha1.PaymentMethodPhaseAwaitingConfirmation},
+	}
+	spm := &stripev1alpha1.StripePaymentMethod{
+		ObjectMeta: metav1.ObjectMeta{Name: pmName, Namespace: ns},
+		Spec: stripev1alpha1.StripePaymentMethodSpec{
+			PaymentMethodRef: stripev1alpha1.PaymentMethodLocalRef{Name: pmName},
+		},
+		Status: stripev1alpha1.StripePaymentMethodStatus{
+			Phase:           stripev1alpha1.StripePaymentMethodPhaseAwaitingConfirmation,
+			CheckoutSession: &stripev1alpha1.StripeCheckoutSessionStatus{ID: "cs_test_hosted"},
+		},
+	}
+	wh, c := newTestWebhook(t, nil, pm, spm)
+
+	body := []byte(`{
+		"object":"event",
+		"id":"evt_hosted_failed",
+		"type":"setup_intent.setup_failed",
+		"data":{"object":{
+			"id":"seti_hosted",
+			"status":"requires_payment_method",
+			"last_setup_error":{"code":"card_declined","message":"Your card was declined."},
+			"metadata":{
+				"stripe_payment_method_namespace":"default",
+				"stripe_payment_method_name":"pm-hosted"
+			}
+		}}
+	}`)
+	req := httptest.NewRequest(http.MethodPost, Endpoint, bytes.NewReader(body))
+	req.Header.Set("Stripe-Signature", stripeSignature(t, body, testWebhookSecret, time.Now()))
+	rec := httptest.NewRecorder()
+	wh.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (body: %s)", rec.Code, rec.Body.String())
+	}
+
+	var gotPM billingv1alpha1.PaymentMethod
+	if err := c.Get(t.Context(), client.ObjectKey{Namespace: ns, Name: pmName}, &gotPM); err != nil {
+		t.Fatalf("get PaymentMethod: %v", err)
+	}
+	if gotPM.Status.Phase != billingv1alpha1.PaymentMethodPhaseAwaitingConfirmation {
+		t.Errorf("PaymentMethod phase: want AwaitingConfirmation, got %q", gotPM.Status.Phase)
+	}
+	var gotSPM stripev1alpha1.StripePaymentMethod
+	if err := c.Get(t.Context(), client.ObjectKey{Namespace: ns, Name: pmName}, &gotSPM); err != nil {
+		t.Fatalf("get StripePaymentMethod: %v", err)
+	}
+	if gotSPM.Status.Phase != stripev1alpha1.StripePaymentMethodPhaseAwaitingConfirmation {
+		t.Errorf("StripePaymentMethod phase: want AwaitingConfirmation, got %q", gotSPM.Status.Phase)
+	}
+	if gotSPM.Status.SetupIntent != nil {
+		t.Errorf("StripePaymentMethod setupIntent: want unset, got %+v", gotSPM.Status.SetupIntent)
+	}
+}

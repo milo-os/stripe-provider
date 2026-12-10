@@ -449,10 +449,7 @@ func (c *Client) CreateSetupIntent(ctx context.Context, customerID, stripePaymen
 		return nil, errors.New("CreateSetupIntent requires a customer id")
 	}
 	params := &stripego.SetupIntentCreateParams{
-		Metadata: map[string]string{
-			"stripe_payment_method_namespace": stripePaymentMethodNamespace,
-			"stripe_payment_method_name":      stripePaymentMethodName,
-		},
+		Metadata:                  setupIntentMetadata(stripePaymentMethodNamespace, stripePaymentMethodName),
 		Customer:                  stripego.String(customerID),
 		Usage:                     stripego.String(string(stripego.SetupIntentUsageOffSession)),
 		AllowedPaymentMethodTypes: stripego.StringSlice([]string{"card"}),

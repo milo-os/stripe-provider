@@ -25,6 +25,7 @@ rules:
   - billingaccounts
   - paymentmethodclasses
   - paymentmethods
+  - paymentmethodsetuplinks
   - servicepricings
   verbs:
   - get
@@ -34,6 +35,7 @@ rules:
   - billing.miloapis.com
   resources:
   - paymentmethods/status
+  - paymentmethodsetuplinks/status
   verbs:
   - get
   - patch

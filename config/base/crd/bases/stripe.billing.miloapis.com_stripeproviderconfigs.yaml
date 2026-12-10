@@ -62,6 +62,35 @@ spec:
                   Pod — typically sourced from a Kubernetes Secret synced out of
                   an external secret manager.
                 type: string
+              hostedSetup:
+                description: |-
+                  HostedSetup is where Stripe sends people after the hosted page that
+                  collects a Hosted payment method's card. When unset, Hosted payment
+                  methods fail with reason HostedCollectionUnsupported.
+                properties:
+                  cancelURL:
+                    description: |-
+                      CancelURL is where Stripe sends the person if they leave without
+                      adding a card.
+                    maxLength: 2048
+                    type: string
+                    x-kubernetes-validations:
+                    - message: cancelURL must be an https link
+                      rule: self.startsWith('https://')
+                  successURL:
+                    description: |-
+                      SuccessURL is where Stripe sends the person once their card is
+                      added. Stripe replaces {CHECKOUT_SESSION_ID} in it with the
+                      session's ID.
+                    maxLength: 2048
+                    type: string
+                    x-kubernetes-validations:
+                    - message: successURL must be an https link
+                      rule: self.startsWith('https://')
+                required:
+                - cancelURL
+                - successURL
+                type: object
               invoiceNumbers:
                 description: |-
                   InvoiceNumbers turns on numeric invoice numbers. When set, each

@@ -43,6 +43,33 @@ type StripeProviderConfigSpec struct {
 	//
 	// +kubebuilder:validation:Optional
 	InvoiceNumbers *InvoiceNumbersConfig `json:"invoiceNumbers,omitempty"`
+
+	// HostedSetup is where Stripe sends people after the hosted page that
+	// collects a Hosted payment method's card. When unset, Hosted payment
+	// methods fail with reason HostedCollectionUnsupported.
+	//
+	// +kubebuilder:validation:Optional
+	HostedSetup *HostedSetupConfig `json:"hostedSetup,omitempty"`
+}
+
+// HostedSetupConfig holds the pages Stripe Checkout returns people to.
+type HostedSetupConfig struct {
+	// SuccessURL is where Stripe sends the person once their card is
+	// added. Stripe replaces {CHECKOUT_SESSION_ID} in it with the
+	// session's ID.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:XValidation:rule="self.startsWith('https://')",message="successURL must be an https link"
+	SuccessURL string `json:"successURL"`
+
+	// CancelURL is where Stripe sends the person if they leave without
+	// adding a card.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:XValidation:rule="self.startsWith('https://')",message="cancelURL must be an https link"
+	CancelURL string `json:"cancelURL"`
 }
 
 // InvoiceNumbersConfig sets how customer numbers are handed out.

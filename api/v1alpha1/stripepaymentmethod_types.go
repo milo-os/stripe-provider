@@ -77,6 +77,23 @@ type StripeSetupIntentStatus struct {
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 }
 
+// StripeCheckoutSessionStatus is the open Checkout session collecting a
+// Hosted payment method's card. Its link goes on the billing
+// PaymentMethodSetupLink, not here, so only those who can add payment
+// methods can read it.
+type StripeCheckoutSessionStatus struct {
+	// ID is the Stripe Checkout session identifier (e.g. `cs_…`).
+	//
+	// +kubebuilder:validation:Optional
+	ID string `json:"id,omitempty"`
+
+	// ExpiresAt is when the session stops working. The controller creates
+	// a new one when this passes and the card still hasn't been added.
+	//
+	// +kubebuilder:validation:Optional
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
+}
+
 // StripeInstrumentDetails captures Stripe-side instrument metadata
 // retrieved after confirmation. The billing-side projection onto
 // PaymentMethod.status.details is derived from these fields.
@@ -136,10 +153,18 @@ type StripePaymentMethodStatus struct {
 	// +kubebuilder:validation:Optional
 	StripePaymentMethodID string `json:"stripePaymentMethodId,omitempty"`
 
-	// SetupIntent captures the in-flight setup session.
+	// SetupIntent captures the in-flight setup session. For a Hosted
+	// payment method it's set only once the Checkout session's SetupIntent
+	// succeeds.
 	//
 	// +kubebuilder:validation:Optional
 	SetupIntent *StripeSetupIntentStatus `json:"setupIntent,omitempty"`
+
+	// CheckoutSession is the Checkout session collecting the card, for a
+	// payment method whose spec.collection is Hosted.
+	//
+	// +kubebuilder:validation:Optional
+	CheckoutSession *StripeCheckoutSessionStatus `json:"checkoutSession,omitempty"`
 
 	// ConfirmedAt is the timestamp Stripe confirmed the SetupIntent.
 	//
