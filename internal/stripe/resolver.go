@@ -26,6 +26,15 @@ type ResolvedConfig struct {
 	SecretKey          string
 	WebhookSecret      string
 	APIVersion         string
+	// HostedSetup is spec.hostedSetup: where Checkout sends people after
+	// collecting a Hosted payment method's card. Nil when unset.
+	HostedSetup *HostedSetupURLs
+}
+
+// HostedSetupURLs are the pages Stripe Checkout returns people to.
+type HostedSetupURLs struct {
+	SuccessURL string
+	CancelURL  string
 }
 
 const (
@@ -61,11 +70,15 @@ func ResolveConfig(ctx context.Context, c client.Reader, name string) (*Resolved
 	if cfg.Spec.PublishableKey == "" {
 		return nil, errors.New("StripeProviderConfig.spec.publishableKey is empty")
 	}
-	return &ResolvedConfig{
+	resolved := &ResolvedConfig{
 		ProviderConfigName: cfg.Name,
 		PublishableKey:     cfg.Spec.PublishableKey,
 		SecretKey:          sec,
 		WebhookSecret:      wh,
 		APIVersion:         cfg.Spec.APIVersion,
-	}, nil
+	}
+	if h := cfg.Spec.HostedSetup; h != nil {
+		resolved.HostedSetup = &HostedSetupURLs{SuccessURL: h.SuccessURL, CancelURL: h.CancelURL}
+	}
+	return resolved, nil
 }

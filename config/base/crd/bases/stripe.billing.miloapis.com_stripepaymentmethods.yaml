@@ -80,6 +80,22 @@ spec:
             description: StripePaymentMethodStatus defines the observed state of a
               StripePaymentMethod.
             properties:
+              checkoutSession:
+                description: |-
+                  CheckoutSession is the Checkout session collecting the card, for a
+                  payment method whose spec.collection is Hosted.
+                properties:
+                  expiresAt:
+                    description: |-
+                      ExpiresAt is when the session stops working. The controller creates
+                      a new one when this passes and the card still hasn't been added.
+                    format: date-time
+                    type: string
+                  id:
+                    description: ID is the Stripe Checkout session identifier (e.g.
+                      `cs_…`).
+                    type: string
+                type: object
               conditions:
                 description: Conditions represent the latest available observations.
                 items:
@@ -210,7 +226,10 @@ spec:
                 - Failed
                 type: string
               setupIntent:
-                description: SetupIntent captures the in-flight setup session.
+                description: |-
+                  SetupIntent captures the in-flight setup session. For a Hosted
+                  payment method it's set only once the Checkout session's SetupIntent
+                  succeeds.
                 properties:
                   clientSecret:
                     description: |-

@@ -302,6 +302,15 @@ func (wh *Webhook) handleSetupIntentFailed(ctx context.Context, event *stripego.
 	if err != nil || spm == nil {
 		return err
 	}
+	// On a hosted Checkout page the person sees the decline and can try
+	// another card on the same page, so a failed attempt doesn't fail the
+	// payment method. If they give up, the session expires and the
+	// controller opens a new one.
+	if spm.Status.CheckoutSession != nil {
+		log.Info("ignoring failed attempt on a hosted setup page; the person can retry there",
+			"stripePaymentMethod", spm.Name, "namespace", spm.Namespace, "setupIntent", si.ID)
+		return nil
+	}
 	if err := wh.patchStripeFailure(ctx, spm, si); err != nil {
 		return err
 	}

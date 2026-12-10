@@ -16,6 +16,12 @@ metadata:
   name: default
 spec:
   publishableKey: pk_test_replace_me
+  # Pages Stripe Checkout returns people to after a Hosted payment
+  # method's setup page. Optional; without it, Hosted payment methods
+  # fail with HostedCollectionUnsupported.
+  hostedSetup:
+    successURL: https://example.com/billing/card-added?session={CHECKOUT_SESSION_ID}
+    cancelURL: https://example.com/billing/card-added?cancelled=true
 ---
 # Register the Stripe provider as the cluster-default PaymentMethodClass.
 # The defaulting webhook for PaymentMethod uses a label selector to

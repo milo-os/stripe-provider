@@ -86,6 +86,13 @@ type StripePaymentMethodReconciler struct {
 	// with the BillingAccountReconciler; SetupWithManager creates one
 	// when unset.
 	Customers *StripeCustomers
+
+	// HostedStripe builds the Stripe client for Hosted payment methods.
+	// Nil means the real client; tests substitute a fake.
+	HostedStripe func(*stripeinternal.ResolvedConfig) hostedSetupStripe
+
+	// Now returns the current time. Nil means time.Now.
+	Now func() time.Time
 }
 
 // +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripepaymentmethods,verbs=get;list;watch;update;patch
@@ -97,6 +104,8 @@ type StripePaymentMethodReconciler struct {
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=paymentmethods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=paymentmethods/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=billingaccounts,verbs=get;list;watch
+// +kubebuilder:rbac:groups=billing.miloapis.com,resources=paymentmethodsetuplinks,verbs=get;list;watch
+// +kubebuilder:rbac:groups=billing.miloapis.com,resources=paymentmethodsetuplinks/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 
 func (r *StripePaymentMethodReconciler) Reconcile(ctx context.Context, req reconcile.Request) (ctrl.Result, error) {
@@ -128,6 +137,20 @@ func (r *StripePaymentMethodReconciler) Reconcile(ctx context.Context, req recon
 	switch spm.Status.Phase {
 	case stripev1alpha1.StripePaymentMethodPhaseActive, stripev1alpha1.StripePaymentMethodPhaseFailed:
 		return ctrl.Result{}, nil
+	}
+
+	// A Hosted payment method collects its card on a Stripe Checkout
+	// session rather than a SetupIntent the client confirms.
+	var pm billingv1alpha1.PaymentMethod
+	pmKey := types.NamespacedName{Namespace: spm.Namespace, Name: spm.Spec.PaymentMethodRef.Name}
+	if err := r.Client.Get(ctx, pmKey, &pm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, fmt.Errorf("getting parent PaymentMethod %s/%s: %w", pmKey.Namespace, pmKey.Name, err)
+	}
+	if pm.Spec.Collection == billingv1alpha1.PaymentMethodCollectionHosted {
+		return r.reconcileHosted(ctx, &spm, &pm)
 	}
 
 	// If a SetupIntent is in-flight, check whether it has expired
@@ -323,6 +346,15 @@ func (r *StripePaymentMethodReconciler) reconcileDelete(ctx context.Context, spm
 				detachErr = err
 			}
 		}
+		// Stop an open hosted setup page working. A Checkout session's
+		// SetupIntent can't be canceled directly; expiring the session
+		// does it.
+		if detachErr == nil && spm.Status.CheckoutSession != nil &&
+			spm.Status.Phase != stripev1alpha1.StripePaymentMethodPhaseActive {
+			if err := stripe.ExpireCheckoutSession(ctx, spm.Status.CheckoutSession.ID); err != nil {
+				detachErr = err
+			}
+		}
 		if detachErr == nil {
 			detachErr = stripe.DetachPaymentMethod(ctx, spm.Status.StripePaymentMethodID)
 		}
@@ -493,9 +525,17 @@ func (r *StripePaymentMethodReconciler) ensurePaymentMethodAwaiting(ctx context.
 		Status:             metav1.ConditionFalse,
 		ObservedGeneration: pm.Generation,
 		Reason:             "AwaitingConfirmation",
-		Message:            "Stripe SetupIntent created; awaiting consumer confirmation.",
+		Message:            awaitingMessage(spm),
 	})
 	return r.Client.Status().Patch(ctx, &pm, client.MergeFrom(base))
+}
+
+// awaitingMessage says what the payment method is waiting for.
+func awaitingMessage(spm *stripev1alpha1.StripePaymentMethod) string {
+	if spm.Status.CheckoutSession != nil {
+		return "Stripe Checkout session created; waiting for the card to be added on the hosted page."
+	}
+	return "Stripe SetupIntent created; awaiting consumer confirmation."
 }
 
 func (r *StripePaymentMethodReconciler) customers() *StripeCustomers {
