@@ -393,6 +393,84 @@ func TestEnsureDraftInvoice_UpdatesADraftWhoseDueDaysChanged(t *testing.T) {
 	}
 }
 
+func TestEnsureDraftInvoice_WritesTheMemo(t *testing.T) {
+	f := &fakeInvoices{
+		coupons: map[string]bool{"datum-pct-10": true},
+		drafts:  `{"object":"list","data":[],"has_more":false}`,
+		lines:   `{"object":"list","data":[],"has_more":false}`,
+		invoice: `{"id":"in_1","object":"invoice","status":"draft","collection_method":"send_invoice","created":1796083200,"due_date":1799971200,"description":"Year 1 of 3","metadata":{"datum_memo":"true"}}`,
+	}
+	d := invoiceDraft()
+	d.Description = "Year 1 of 3"
+	if _, err := newInvoicesClient(t, f).EnsureDraftInvoice(context.Background(), "", d); err != nil {
+		t.Fatalf("EnsureDraftInvoice: %v", err)
+	}
+	create := f.find(http.MethodPost, "/v1/invoices")[0]
+	if create.form.Get("description") != "Year 1 of 3" || create.form.Get("metadata[datum_memo]") != "true" {
+		t.Errorf("created with description %q, datum_memo %q; want the memo, marked ours",
+			create.form.Get("description"), create.form.Get("metadata[datum_memo]"))
+	}
+	if d.Metadata[MetadataMemo] != "" {
+		t.Errorf("the draft's own metadata was changed: %v", d.Metadata)
+	}
+	if n := len(f.find(http.MethodPost, "/v1/invoices/in_1")); n != 0 {
+		t.Errorf("memo already right, but updated %d times", n)
+	}
+}
+
+func TestEnsureDraftInvoice_SyncsTheMemoOnADraft(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// have is the draft's description and whether we wrote it.
+		have     string
+		ours     bool
+		want     string
+		wantSent bool
+		wantMemo string
+		wantMark string
+	}{
+		{name: "memo changed", have: "Year 1 of 3", ours: true, want: "Year 2 of 3", wantSent: true, wantMemo: "Year 2 of 3", wantMark: "true"},
+		{name: "memo added", want: "Year 1 of 3", wantSent: true, wantMemo: "Year 1 of 3", wantMark: "true"},
+		{name: "our memo removed", have: "Year 1 of 3", ours: true, wantSent: true, wantMemo: "", wantMark: ""},
+		{name: "Stripe's default memo kept", have: "Pay by wire to account 123"},
+		{name: "memo unchanged", have: "Year 1 of 3", ours: true, want: "Year 1 of 3"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			metadata := `{}`
+			if tt.ours {
+				metadata = `{"datum_memo":"true"}`
+			}
+			f := &fakeInvoices{
+				coupons: map[string]bool{"datum-pct-10": true},
+				lines:   `{"object":"list","data":[],"has_more":false}`,
+				invoice: `{"id":"in_1","object":"invoice","status":"draft","collection_method":"send_invoice","created":1796083200,"due_date":1799971200,"description":"` + tt.have + `","metadata":` + metadata + `}`,
+			}
+			d := invoiceDraft()
+			d.Description = tt.want
+			if _, err := newInvoicesClient(t, f).EnsureDraftInvoice(context.Background(), "in_1", d); err != nil {
+				t.Fatalf("EnsureDraftInvoice: %v", err)
+			}
+			updates := f.find(http.MethodPost, "/v1/invoices/in_1")
+			if !tt.wantSent {
+				if len(updates) != 0 {
+					t.Errorf("want the draft left alone, got %d updates", len(updates))
+				}
+				return
+			}
+			if len(updates) != 1 {
+				t.Fatalf("want one update, got %d", len(updates))
+			}
+			form := updates[0].form
+			if !form.Has("description") || form.Get("description") != tt.wantMemo {
+				t.Errorf("description = %q (sent %v), want %q", form.Get("description"), form.Has("description"), tt.wantMemo)
+			}
+			if !form.Has("metadata[datum_memo]") || form.Get("metadata[datum_memo]") != tt.wantMark {
+				t.Errorf("metadata[datum_memo] = %q, want %q", form.Get("metadata[datum_memo]"), tt.wantMark)
+			}
+		})
+	}
+}
+
 func TestEnsureDraftInvoice_RewritesChangedLinesAndRemovesOldOnes(t *testing.T) {
 	d := invoiceDraft()
 	rackHash := d.Lines[0].hash()

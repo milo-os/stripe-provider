@@ -230,6 +230,15 @@ spec:
                 x-kubernetes-list-map-keys:
                 - key
                 x-kubernetes-list-type: map
+              memo:
+                description: |-
+                  Memo, on an Invoice, is printed in the Stripe invoice's memo (its
+                  description), for the customer to read: the invoice memos of its
+                  contract and charges. Changing it updates the draft until the
+                  invoice is finalized. A preview draft has a memo of its own, saying
+                  it's a preview.
+                maxLength: 500
+                type: string
               purpose:
                 description: Purpose is Preview, PreviewDraft or Invoice.
                 enum:

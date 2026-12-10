@@ -165,6 +165,7 @@ spec:
         listUnitAmount: "350.00"
         billingEntitlement: acme
   daysUntilDue: 14            # optional; due date on payment terms, in place of net days
+  memo: Year 1 of 3           # optional, up to 500 characters; printed in the invoice's memo
   finalize: false             # set true when the source issues the invoice
 status:
   invoiceId: in_...
@@ -450,6 +451,11 @@ that many days later instead of the arrangement's net days. It's ignored for
 an account that isn't on payment terms: that invoice is charged to the
 payment method, and has no due date.
 
+`spec.memo` (up to 500 characters, Stripe's limit) is printed in the
+invoice's memo, Stripe's `description`. openmeter-provider fills it from
+the invoice memo of the account's contract (see billing's `docs/enhancements/invoice-memos.md`). A preview
+draft keeps its own memo, saying it's a preview.
+
 ## Controllers
 
 ### Product controller
@@ -501,8 +507,10 @@ Reconciles `StripeInvoice`s with `purpose: Invoice`. On each pass:
    - `collection_method` and `days_until_due` from the payment arrangement,
      with `spec.daysUntilDue` in place of its net days when set;
    - `automatic_tax.enabled: true`;
+   - `description` from `spec.memo`, when set;
    - metadata: `om_invoice_id` (for OpenMeter's invoices), `datum_stripe_invoice`
-     (namespace/name), `datum_purpose`.
+     (namespace/name), `datum_purpose`, and `datum_memo: "true"` when it
+     writes a memo.
    - It records `status.invoiceId` before anything else.
 3. **Sync the lines.** Each invoice item carries its line's key
    (`datum_line_key`) and a hash of everything it's written from
@@ -512,8 +520,11 @@ Reconciles `StripeInvoice`s with `purpose: Invoice`. On each pass:
    for every field. See [Writing Lines](#writing-lines). Every item is created
    with `invoice` set to this invoice. The draft's collection method and
    days until due follow the payment arrangement and `spec.daysUntilDue` if
-   they changed. Any change to the spec, not just its lines, writes the
-   draft again, so a new due date reaches Stripe before it's finalized.
+   they changed, and so does its memo. A memo removed from the spec is
+   cleared only when `datum_memo` says we wrote it, so a default memo Stripe
+   fills in from its invoice settings is kept. Any change to the spec, not
+   just its lines, writes the draft again, so a new due date or memo reaches
+   Stripe before it's finalized.
 4. **Read back** amounts, discounts and tax per line, totals, and the tax
    broken down by what Stripe charged, into status, with the tax code each
    line was written with.

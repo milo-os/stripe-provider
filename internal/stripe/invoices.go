@@ -39,6 +39,10 @@ const (
 	// MetadataLineHash is a hash of everything a line is written from, on
 	// its invoice item, so a line whose spec changed is rewritten.
 	MetadataLineHash = "datum_line_hash"
+	// MetadataMemo is "true" on an invoice whose memo we wrote. A memo
+	// removed later is cleared only then, so a default memo Stripe filled
+	// in from its invoice settings is left alone.
+	MetadataMemo = "datum_memo"
 )
 
 // Collection methods for an invoice.
@@ -59,7 +63,8 @@ type InvoiceDraft struct {
 	CustomerID string
 	// Currency is the ISO 4217 code, e.g. "USD".
 	Currency string
-	// Description is the invoice's memo.
+	// Description is the invoice's memo, printed for the customer. ""
+	// leaves the memo alone, or clears one we wrote earlier.
 	Description string
 	// Metadata is stamped on the invoice.
 	Metadata map[string]string
@@ -335,6 +340,7 @@ func (c *Client) EnsureDraftInvoice(ctx context.Context, existingID string, d In
 		}
 		if d.Description != "" {
 			params.Description = stripego.String(d.Description)
+			params.Metadata = withMemoMarked(d.Metadata)
 		}
 		if d.collectionMethod() == CollectionSendInvoice {
 			params.DaysUntilDue = stripego.Int64(d.DaysUntilDue)
@@ -358,6 +364,9 @@ func (c *Client) EnsureDraftInvoice(ctx context.Context, existingID string, d In
 		return c.invoiceResult(ctx, inv)
 	}
 	if err := c.syncCollection(ctx, inv, d); err != nil {
+		return &InvoiceResult{ID: id}, err
+	}
+	if err := c.syncMemo(ctx, inv, d); err != nil {
 		return &InvoiceResult{ID: id}, err
 	}
 	if err := c.syncLines(ctx, id, d); err != nil {
@@ -392,6 +401,39 @@ func (c *Client) syncCollection(ctx context.Context, inv *stripego.Invoice, d In
 		return fmt.Errorf("setting collection on Stripe draft %s: %w", inv.ID, err)
 	}
 	return nil
+}
+
+// syncMemo sets the draft's memo to d's when it's changed, and clears a
+// memo we wrote that d no longer has. A memo we didn't write, such as
+// Stripe's default memo, is kept while d has none.
+func (c *Client) syncMemo(ctx context.Context, inv *stripego.Invoice, d InvoiceDraft) error {
+	ours := inv.Metadata[MetadataMemo] != ""
+	params := &stripego.InvoiceUpdateParams{}
+	switch {
+	case d.Description != "" && (inv.Description != d.Description || !ours):
+		params.Description = stripego.String(d.Description)
+		params.AddMetadata(MetadataMemo, "true")
+	case d.Description == "" && ours:
+		// An empty string clears the memo, and the metadata key.
+		params.Description = stripego.String("")
+		params.AddMetadata(MetadataMemo, "")
+	default:
+		return nil
+	}
+	if _, err := c.api.V1Invoices.Update(ctx, inv.ID, params); err != nil {
+		return fmt.Errorf("setting the memo on Stripe draft %s: %w", inv.ID, err)
+	}
+	return nil
+}
+
+// withMemoMarked is metadata with MetadataMemo set, leaving m as it is.
+func withMemoMarked(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m)+1)
+	for k, v := range m {
+		out[k] = v
+	}
+	out[MetadataMemo] = "true"
+	return out
 }
 
 func daysBetween(from, to int64) int64 {

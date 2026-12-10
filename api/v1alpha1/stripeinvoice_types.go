@@ -113,6 +113,16 @@ type StripeInvoiceSpec struct {
 	// +kubebuilder:validation:Maximum=365
 	DaysUntilDue *int32 `json:"daysUntilDue,omitempty"`
 
+	// Memo, on an Invoice, is printed in the Stripe invoice's memo (its
+	// description), for the customer to read: the invoice memos of its
+	// contract and charges. Changing it updates the draft until the
+	// invoice is finalized. A preview draft has a memo of its own, saying
+	// it's a preview.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=500
+	Memo string `json:"memo,omitempty"`
+
 	// Finalize, on an Invoice, finalizes it in Stripe once it's synced.
 	// Stripe then charges the default payment method, or sends the invoice
 	// for an account on payment terms. It can't be undone, and the lines
