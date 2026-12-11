@@ -177,16 +177,63 @@ status:
       amount: "1200.00"
       discount: "120.00"
       tax: "86.40"
+      taxCode: txcd_...       # the code the line was written with; empty for the account's default
   subtotal: "1200.00"
   discount: "120.00"
   tax: "86.40"
+  taxes:                      # tax, split by what Stripe Tax charged
+    - name: Sales Tax
+      jurisdiction: California
+      country: US
+      state: CA
+      rate: "8"               # percent
+      taxableAmount: "1080.00"
+      amount: "86.40"
+      taxabilityReason: standard_rated  # Stripe's own word
   total: "1166.40"
   hostedInvoiceUrl: ""        # set at finalization
   finalizedAt: null
   dueDate: null               # for an invoice that's sent
   paidAt: null
+  voidedAt: null
+  markedUncollectibleAt: null
   amountPaid: "0.00"
   amountRemaining: "0.00"
+  payments:                   # one per Stripe invoice payment, oldest first
+    - id: inpay_...
+      status: Succeeded       # Succeeded | Failed | Pending | Canceled
+      amount: "1166.40"
+      time: 2027-01-02T00:00:00Z
+      method:
+        type: Card            # Card | BankAccount | BankTransfer | OutOfBand | Other
+        brand: visa
+        last4: "4242"
+        stripePaymentMethodId: pm_...
+      reference: ""           # a bank transfer's or an out-of-band payment's
+  creditNotes:                # credit notes against the invoice, oldest first
+    - id: cn_...
+      number: 1042-0003-CN-01
+      status: Issued          # Issued | Void
+      amount: "200.00"        # tax included
+      issuedAt: 2027-01-10T00:00:00Z
+      reason: ProductUnsatisfactory
+      memo: Cabling finished a week late
+  refunds:                    # refunds of its payments, oldest first
+    - id: re_...
+      status: Succeeded       # Succeeded | Pending | Failed | Canceled
+      amount: "200.00"
+      time: 2027-01-10T00:00:00Z
+      paymentId: inpay_...    # in payments
+      creditNoteId: cn_...    # in creditNotes; unset for a refund without one
+      reason: ProductUnsatisfactory
+  disputes:                   # disputes of its payments, oldest first
+    - id: dp_...
+      status: Lost            # Inquiry | Open | Won | Lost
+      amount: "966.40"
+      openedAt: 2027-02-01T00:00:00Z
+      closedAt: 2027-03-03T00:00:00Z
+      paymentId: inpay_...
+      reason: product_not_received  # Stripe's own word
   linesHash: 3f9a...          # the spec lines last written
   dashboardUrl: https://dashboard.stripe.com/invoices/in_...
   conditions: [Synced, Finalized, AmountsMatch, PaymentFailed]
@@ -206,6 +253,191 @@ Rules, enforced by CEL:
   finalized invoice.
 - `finalize` is only allowed for `purpose: Invoice`.
 - Up to 250 lines, Stripe's limit per invoice.
+
+#### Payments, credits, taxes and tax codes in status
+
+openmeter-provider projects these into billing's `Invoice`, for the staff
+portal's ledger and invoice detail (billing's
+[Invoice Detail and the Account Ledger](https://github.com/milo-os/billing/blob/main/docs/enhancements/invoice-detail-and-ledger.md)).
+The customer's balance is on its `StripeCustomer`: see
+[Customer balance](#customer-balance).
+
+`status.payments` has one entry per Stripe invoice payment that's been
+tried, at most the newest 50, oldest first. Only an `Invoice` that's been
+finalized has any.
+
+Stripe makes an invoice its payment the moment it's finalized, open, before
+anyone has tried to pay. An invoice sent for payment has one, with the
+customer's default card on its PaymentIntent, though nothing will be
+charged. So an open payment is listed only once it's been tried or is under
+way, and an invoice waiting to be paid has none. It appears when it's
+attempted: Stripe's events have the invoice read again.
+
+| Field | From Stripe |
+|---|---|
+| `id` | The invoice payment's ID (`inpay_...`). It keys the list. |
+| `status` | `paid` is `Succeeded` and `canceled` is `Canceled`. An `open` payment is `Failed` when its PaymentIntent is back to `requires_payment_method` after a failed attempt. It's `Pending` when the PaymentIntent is `processing`, is waiting on the customer (`requires_action`: to authenticate, or to send a bank transfer), or has a charge. Any other `open` payment was never attempted, and is left out: a PaymentIntent in `requires_payment_method` or `requires_confirmation` with no charge and no error, or a payment with neither a PaymentIntent nor a payment record. |
+| `amount` | `amount_paid` for a `Succeeded` payment, else `amount_requested`. |
+| `time` | When it reached its status: `paid_at`, `canceled_at`, or the failed charge's time. The payment's `created` when Stripe has nothing better. |
+| `method` | `Card` or `BankAccount` (a US bank account) with brand, last four and bank name, from the charge's payment method details. `BankTransfer` is a payment from the customer's cash balance, which a bank transfer they sent funds. `OutOfBand` is a payment record: one made outside Stripe and recorded on the invoice. Anything else is `Other`. Unset when Stripe doesn't say. |
+| `failureReason` | On a `Failed` payment: `Declined`, `InsufficientFunds`, `ExpiredCard`, `AuthenticationRequired` or `ProcessingError`, by the mapping payment method setup uses. Stripe's codes aren't kept. |
+| `reference` | What the payer quoted, to match the payment to a bank statement. For a `BankTransfer`, the reference on the bank transfer that funded it, when that transfer is the only money that could have. For an `OutOfBand` payment, the payment record's reference (`processor_details.custom.payment_reference`), else its description. Unset otherwise. |
+
+Stripe doesn't tie a payment made from the cash balance to a transfer: the
+balance is a pot of money per currency. Its transactions say when a
+transfer came in, with its reference, and when money was applied to a
+payment. References are matched within a currency, by the currency Stripe
+gives each transaction: a transfer in one currency never funds a payment
+in another, however the two are interleaved.
+
+A payment takes a transfer's reference only when the transfer is the only
+money that could have paid it. Within the payment's currency:
+
+- the transfer is the last thing that happened to the balance before money
+  was applied to the payment, other than money applied to other payments;
+- the balance was at zero when the transfer came in, by the transaction's
+  `ending_balance` less its `net_amount`;
+- the transfer covers everything applied from the balance before the next
+  transfer;
+- no transfer was reversed since; and
+- the funding is a bank transfer.
+
+Otherwise the payment has no reference, rather than a guessed one. Stripe
+spends a currency's balance as one sum, so a transfer onto money already
+there can't be told apart from it: a customer with USD 100 on the balance
+who sends another USD 100 and then pays USD 50 gets no reference, though
+the transfer alone would have been enough. The same goes for whatever an
+overpayment leaves behind, until it's used up. It also covers two
+transfers that paid one invoice between them, money returned to the
+balance from another payment or a refund, a transaction Stripe gives no
+currency for, and a transfer more than 300 transactions back. One transfer
+onto an empty balance that paid several invoices in full gives each its
+reference.
+
+Reading the transactions is one call more, made only for an invoice with a
+payment from the cash balance.
+
+Stripe retries a failed charge on the same PaymentIntent, so the same
+invoice payment. A charge that fails and later succeeds is one entry that
+goes from `Failed` to `Succeeded`, not two. Two entries mean two payments:
+a part payment, or one made another way after the first failed.
+
+`status.taxes` has one entry per tax Stripe Tax reports on the invoice
+(`total_taxes`), at most 50, for previews too. `name`, `jurisdiction`,
+`country`, `state` and `rate` are the tax rate's. `rate` is the percentage
+Stripe applied, so `"0"` on a tax that wasn't charged, whatever the
+jurisdiction's own rate is. `taxabilityReason` is Stripe's word for why the
+amount is what it is, such as `standard_rated`, `reverse_charge`,
+`not_collecting` or `customer_exempt`: an invoice with no tax still lists
+the tax that wasn't charged and the reason. The consumer maps it to its own
+reasons.
+
+`status.lines[].taxCode` is the tax code the line was written with: its
+own, else its Product's, and empty when neither has one, so the account's
+default applied. Stripe doesn't return a line's tax code, so it's recorded
+when the lines are written, and kept from then on: a finalized invoice
+keeps the codes of its last write, even after its Product's code changes.
+An invoice finalized before this was recorded has none.
+
+`status.creditNotes` has one entry per Stripe credit note against the
+invoice, voided ones included, at most the newest 50, oldest first.
+
+| Field | From Stripe |
+|---|---|
+| `id`, `number` | The credit note's ID and number. |
+| `status` | `issued` is `Issued`, `void` is `Void`. |
+| `amount` | Its `total`, tax included. |
+| `issuedAt`, `voidedAt` | `created` and `voided_at`. |
+| `reason` | `duplicate`, `fraudulent`, `order_change` and `product_unsatisfactory` map to `Duplicate`, `Fraudulent`, `OrderChange` and `ProductUnsatisfactory`. No reason is `Other`. |
+| `memo` | Its memo. |
+
+A credit note on an open invoice lowers what's due. On a paid one Stripe
+refunds the customer, credits their balance, or records that it was
+settled outside Stripe. The refund is in `refunds`, the balance credit is
+a `credit_note` transaction on the customer's balance, and the amount
+settled outside Stripe is reported as a refund too.
+
+`status.refunds` has the refunds of the invoice's payments, at most the
+newest 50, oldest first, each at the amount that is this invoice's.
+
+Stripe keeps a refund, and a dispute, against the charge, not the invoice,
+and one charge can pay several invoices: a PaymentIntent attached to more
+than one, each taking a share. So a refund or dispute is reported on an
+invoice only as far as it's known to be that invoice's:
+
+- A refund one of the invoice's credit notes lists is reported at the
+  amount the credit note gives it (`refunds[].amount_refunded`), added up
+  when more than one of the invoice's credit notes lists it. A refund can
+  be split between credit notes on different invoices, and each invoice
+  then reports its own part.
+- Any other refund, and every dispute, is reported, in full, only when the
+  charge paid this invoice and nothing else: the invoice payment's
+  `amount_paid` is all the PaymentIntent received (`amount_received`), or
+  all the charge captured when there's no PaymentIntent.
+- On a charge that paid more than this invoice, a refund no credit note
+  lists and a dispute are left out. Stripe doesn't say which invoice they
+  belong to, and listing them on each would count them once per invoice.
+  They're on the charge in Stripe, and on no `StripeInvoice`.
+
+The two invoices' statuses therefore never add up to more than the charge
+was refunded or disputed for. They can add up to less.
+
+| Field | From Stripe |
+|---|---|
+| `id` | The refund's ID. |
+| `status` | `succeeded`, `failed` and `canceled` as they are. `pending` and `requires_action` are `Pending`. |
+| `amount` | This invoice's part of it: what its credit notes give it, else the refund's whole amount on a charge that paid this invoice alone. |
+| `time` | `created`. Stripe keeps no time for when a refund succeeded or failed. |
+| `paymentId` | The entry in `payments` whose charge was refunded. |
+| `creditNoteId` | The credit note whose `refunds` lists it. Unset for a refund made without one, which leaves the invoice as charged. |
+| `reason` | The refund's own (`duplicate`, `fraudulent`, `requested_by_customer`), else its credit note's, else `Other`. |
+
+Two kinds of entry aren't Stripe refunds:
+
+- A credit note's `out_of_band_amount`, money returned outside Stripe, is
+  a `Succeeded` refund with the ID `<credit note id>-out-of-band`, that
+  `creditNoteId`, the credit note's time and reason, and no `paymentId`.
+- A refund recorded against a payment record (the credit note's
+  `payment_record_refund`) is a `Succeeded` refund with the payment
+  record's payment as its `paymentId`.
+
+`status.disputes` has the disputes on the charges of the invoice's
+payments, at most the newest 20, oldest first. A dispute is listed only
+when its charge paid this invoice and nothing else, as above: Stripe
+disputes a charge, and nothing says how much of a shared one is each
+invoice's.
+
+| Field | From Stripe |
+|---|---|
+| `id` | The dispute's ID. |
+| `status` | `warning_needs_response`, `warning_under_review` and `warning_closed` are `Inquiry`: the bank is asking, and no money has moved. `needs_response` and `under_review` are `Open`. `won` is `Won` and `lost` is `Lost`. `prevented` is a closed `Inquiry`: Stripe settled it with a refund, which shows as one. Anything else, such as an appeal, is `Open`. |
+| `amount` | Its amount. |
+| `openedAt` | `created`. |
+| `closedAt` | When it was won or lost, or the inquiry closed. Stripe keeps no such time. For a dispute that's won it's the time of the balance transaction that returned the funds. For any other it's when the controller first read it closed, which `charge.dispute.closed` makes moments after; that time is kept from then on. A dispute closed before this was built gets the time it's first read. |
+| `paymentId` | The entry in `payments` whose charge is disputed. |
+| `reason` | Stripe's own, such as `fraudulent` or `product_not_received`. |
+
+#### Customer balance
+
+`StripeCustomer.status.balance` is the Stripe customer's balance, which
+Stripe carries onto their next invoice, as a signed decimal string. It's
+signed as Stripe signs it: positive for what the customer owes, negative
+for credit. It's unset until it's first read, so `"0.00"` is a balance
+known to be zero.
+
+`StripeCustomer.status.balanceTransactions` are the changes Stripe made to
+it, the newest 100, oldest first: `id`, `type` (Stripe's own word, such as
+`adjustment`, `applied_to_invoice`, `credit_note`, `invoice_overpaid` or
+`invoice_too_small`), `amount` (signed the same way), `time`,
+`description` and `invoice`, the Stripe invoice it belongs to. The consumer
+decides which are entries in a ledger and which an invoice already counts.
+
+A small reconciler of its own reads them: when the customer's ID is first
+published, when Stripe's `customer.updated` event carries a balance that
+isn't the one in status, and every six hours. Each read is two Stripe
+calls, the customer and one page of its balance transactions. It writes
+only these two fields, as a merge patch, so it never undoes what the
+BillingAccount controller writes to the rest of the status.
 
 Customer details come from the account's `StripeCustomer`. Collection method
 and days until due come from the `BillingAccount`'s payment arrangement, as
@@ -293,8 +525,9 @@ Reconciles `StripeInvoice`s with `purpose: Invoice`. On each pass:
    fills in from its invoice settings is kept. Any change to the spec, not
    just its lines, writes the draft again, so a new due date or memo reaches
    Stripe before it's finalized.
-4. **Read back** amounts, discounts and tax per line, and totals, into
-   status.
+4. **Read back** amounts, discounts and tax per line, totals, and the tax
+   broken down by what Stripe charged, into status, with the tax code each
+   line was written with.
 5. **Check amounts.** See [Checking amounts](#checking-amounts). `Synced`
    becomes True only when they match.
 6. **Finalize** when `spec.finalize` is true. The draft is updated with
@@ -309,10 +542,27 @@ Reconciles `StripeInvoice`s with `purpose: Invoice`. On each pass:
    `hostedInvoiceUrl` and `Finalized=True`. Stripe then charges the default
    payment method or sends the invoice, by its collection method.
 7. **Read its state** from Stripe on every pass, and every six hours until
-   it's paid or void: state, number, amounts, due and paid dates, and
-   `PaymentFailed` while Stripe's attempts to charge it are failing. A draft
-   someone deleted in Stripe becomes `state: Deleted` and isn't written
-   again.
+   it's paid or void with no refund or dispute undecided: state, number, amounts, taxes, due, paid, voided and
+   uncollectible dates, its payments, and `PaymentFailed` while Stripe's
+   attempts to charge it are failing. A draft someone deleted in Stripe
+   becomes `state: Deleted` and isn't written again.
+
+   Reading a draft is one Stripe call, the invoice with its tax rates
+   expanded. Reading a finalized invoice is three:
+
+   - the invoice;
+   - its invoice payments, each with its PaymentIntent, last charge and
+     payment method, or its payment record, expanded, so no payment needs
+     a call of its own;
+   - its credit notes, each with its refunds expanded.
+
+   Only an invoice something has happened to costs more: one call for the
+   refunds of each charge Stripe marks as refunded, one for the disputes
+   of each charge it marks as disputed, and one for the customer's cash
+   balance transactions when a payment was made from them. A charge that
+   paid more than this invoice isn't read for either: nothing on it could
+   be reported. An invoice
+   with more than ten lines also has its lines listed.
 
 A `StripeInvoice` deleted before finalization deletes its Stripe draft
 (finalizer). One deleted after finalization leaves the Stripe invoice alone:
@@ -363,11 +613,15 @@ That needs no `StripeInvoice`. For invoices it writes itself, it adds:
 | Event | Effect |
 |---|---|
 | `invoice.finalized` | `state: Open`, number and URLs |
-| `invoice.paid` | `state: Paid` |
-| `invoice.payment_failed` | Condition `PaymentFailed`, with Stripe's reason |
-| `invoice.voided` | `state: Void` |
-| `invoice.marked_uncollectible` | `state: Uncollectible` |
+| `invoice.paid` | `state: Paid`, `paidAt`, its payments |
+| `invoice.payment_failed` | Condition `PaymentFailed`, with Stripe's reason; the payment is `Failed` |
+| `invoice.voided` | `state: Void`, `voidedAt` |
+| `invoice.marked_uncollectible` | `state: Uncollectible`, `markedUncollectibleAt` |
 | `invoice.deleted` | `state: Deleted` |
+| `credit_note.created`, `credit_note.updated`, `credit_note.voided` | The invoice's credit notes, and their refunds |
+| `charge.refunded`, `refund.created`, `refund.updated`, `refund.failed`, `charge.refund.updated` | The invoice's refunds |
+| `charge.dispute.created`, `charge.dispute.updated`, `charge.dispute.closed`, `charge.dispute.funds_withdrawn`, `charge.dispute.funds_reinstated` | The invoice's disputes |
+| `customer.updated` | The `StripeCustomer`'s balance and balance transactions |
 
 An event finds its `StripeInvoice` through `datum_stripe_invoice` (and
 `datum_stripe_invoice_uid`) in the invoice's metadata, and stamps the
@@ -375,10 +629,32 @@ event's ID on its `stripe.billing.miloapis.com/refresh` annotation. The
 controller then reads the invoice from Stripe: events say that something
 changed, Stripe says what, so a late or repeated event can't set an old
 state. `invoice.payment_succeeded`, `invoice.updated` and `invoice.sent` do
-the same. Events for invoices without our metadata (staff-created ones) and
+the same. A part payment leaves the invoice open, so `invoice.paid` doesn't
+say it: `invoice.updated` does, when the invoice's amount paid changes.
+Events for invoices without our metadata (staff-created ones) and
 for preview drafts are ignored. The invoice controller also refreshes state
 every six hours, so a missed event only delays a status. The webhook
 endpoint has to be subscribed to these events in each Stripe account.
+
+The credit note, refund and dispute events don't carry the invoice's
+metadata. A credit note names its invoice, and the `StripeInvoice` is
+found by `status.invoiceId`. A charge, a refund and a dispute name only
+their PaymentIntent, so the webhook asks Stripe which invoices it paid
+(one call, listing invoice payments by PaymentIntent) and refreshes
+those. If that call fails the event is refused, and Stripe sends it again.
+
+Stripe has no event for a customer balance transaction. A change to the
+balance is a change to the customer, so `customer.updated` is what says
+it, and the webhook stamps the `StripeCustomer`'s refresh annotation when
+the event's balance isn't the one in status. The same event follows every
+update the BillingAccount controller makes to the customer's details;
+those carry the balance status already has, and are left alone.
+
+A paid or void invoice is otherwise never read again. One with a refund
+still pending, or a dispute or inquiry that isn't closed, is read every
+six hours until they're decided, so a missed event doesn't leave a dispute
+open for good. A refund or dispute that starts on a settled invoice and
+whose first event is missed isn't seen until the next restart.
 
 ## The Invoice Lifecycle
 

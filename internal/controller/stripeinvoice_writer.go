@@ -79,7 +79,7 @@ func (r *StripeInvoiceReconciler) reconcileInvoice(ctx context.Context, inv *str
 					setCondition(s, inv, stripev1alpha1.StripeInvoiceConditionFinalized, metav1.ConditionFalse, "StripeError", stripeinternal.ErrorMessage(err))
 				}))
 			}
-			if err := r.setStatus(ctx, inv, func(s *stripev1alpha1.StripeInvoiceStatus) { applyInvoiceState(s, inv, result) }); err != nil {
+			if err := r.setStatus(ctx, inv, func(s *stripev1alpha1.StripeInvoiceStatus) { applyInvoiceState(s, inv, result, r.now()) }); err != nil {
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{RequeueAfter: invoiceRefreshInterval}, nil
@@ -133,7 +133,7 @@ func (r *StripeInvoiceReconciler) syncInvoice(ctx context.Context, inv *stripev1
 		s.InvoiceID = result.ID
 		s.DashboardURL = stripe.DashboardInvoiceURL(result.ID)
 		applyAmounts(s, result)
-		applyInvoiceState(s, inv, result)
+		applyInvoiceState(s, inv, result, r.now())
 		if result.Status != "draft" {
 			// Finalized in Stripe by someone else: its lines are what they are.
 			setCondition(s, inv, stripev1alpha1.StripeInvoiceConditionSynced, metav1.ConditionFalse, "Finalized",
@@ -154,7 +154,8 @@ func (r *StripeInvoiceReconciler) syncInvoice(ctx context.Context, inv *stripev1
 
 // refreshInvoice reads the invoice's state from Stripe, so a change made
 // there (finalized, paid, voided, or a draft deleted) reaches status, and
-// keeps reading it every few hours until it's settled.
+// keeps reading it every few hours until it's settled: paid or void, with
+// no refund or dispute still undecided.
 func (r *StripeInvoiceReconciler) refreshInvoice(ctx context.Context, inv *stripev1alpha1.StripeInvoice, stripe stripeInvoicer) (ctrl.Result, error) {
 	if inv.Status.State == stripev1alpha1.StripeInvoiceStateDeleted || inv.Status.InvoiceID == "" {
 		return ctrl.Result{}, nil
@@ -172,7 +173,7 @@ func (r *StripeInvoiceReconciler) refreshInvoice(ctx context.Context, inv *strip
 	}
 	err = r.setStatus(ctx, inv, func(s *stripev1alpha1.StripeInvoiceStatus) {
 		applyAmounts(s, result)
-		applyInvoiceState(s, inv, result)
+		applyInvoiceState(s, inv, result, r.now())
 		if invoiceFinalized(&stripev1alpha1.StripeInvoice{Status: *s}) && s.LinesHash != "" && s.LinesHash != linesHash(inv.Spec.Lines) {
 			setCondition(s, inv, stripev1alpha1.StripeInvoiceConditionSynced, metav1.ConditionFalse, "Finalized",
 				"The lines changed after the invoice was finalized; Stripe keeps the ones it was finalized with")
@@ -183,9 +184,29 @@ func (r *StripeInvoiceReconciler) refreshInvoice(ctx context.Context, inv *strip
 	}
 	switch inv.Status.State {
 	case stripev1alpha1.StripeInvoiceStatePaid, stripev1alpha1.StripeInvoiceStateVoid:
-		return ctrl.Result{}, nil
+		if !unsettled(&inv.Status) {
+			return ctrl.Result{}, nil
+		}
 	}
 	return ctrl.Result{RequeueAfter: invoiceRefreshInterval}, nil
+}
+
+// unsettled reports whether a paid or void invoice still has something
+// Stripe has yet to decide: a refund on its way, or a dispute or inquiry
+// that isn't closed. It's read every few hours until they are, so a missed
+// event doesn't leave a dispute open for good.
+func unsettled(s *stripev1alpha1.StripeInvoiceStatus) bool {
+	for _, r := range s.Refunds {
+		if r.Status == stripev1alpha1.StripeInvoiceRefundStatusPending {
+			return true
+		}
+	}
+	for _, d := range s.Disputes {
+		if d.ClosedAt == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // needsSync reports whether the draft has to be written: it never has been,
@@ -236,8 +257,14 @@ func (r *StripeInvoiceReconciler) setCollection(ctx context.Context, inv *stripe
 	return nil
 }
 
-// applyAmounts copies Stripe's amounts into status.
+// applyAmounts copies Stripe's amounts into status. Stripe doesn't return
+// the tax code a line was written with, so a result that was only read
+// leaves each line the code recorded when it was last written.
 func applyAmounts(s *stripev1alpha1.StripeInvoiceStatus, result *stripeinternal.InvoiceResult) {
+	taxCodes := map[string]string{}
+	for _, l := range s.Lines {
+		taxCodes[l.Key] = l.TaxCode
+	}
 	s.Subtotal = majorUnits(result.Subtotal)
 	s.Discount = majorUnits(result.Discount)
 	s.Tax = majorUnits(result.Tax)
@@ -246,23 +273,149 @@ func applyAmounts(s *stripev1alpha1.StripeInvoiceStatus, result *stripeinternal.
 	s.AmountDue = majorUnits(result.AmountDue)
 	s.AmountPaid = majorUnits(result.AmountPaid)
 	s.AmountRemaining = majorUnits(result.AmountRemaining)
+	s.Taxes = invoiceTaxes(result)
 	s.Lines = nil
 	for _, l := range result.Lines {
+		taxCode := l.TaxCode
+		if !result.TaxCodesKnown {
+			taxCode = taxCodes[l.Key]
+		}
 		s.Lines = append(s.Lines, stripev1alpha1.StripeInvoiceLineStatus{
 			Key: l.Key, InvoiceItemID: l.InvoiceItemID,
 			Amount: majorUnits(l.Amount), Discount: majorUnits(l.Discount), Tax: majorUnits(l.Tax),
+			TaxCode: taxCode,
 		})
 	}
 }
 
+const (
+	// These are the most of each that status holds, as its schema allows.
+	maxStatusTaxes       = 50
+	maxStatusPayments    = 50
+	maxStatusCreditNotes = 50
+	maxStatusRefunds     = 50
+	maxStatusDisputes    = 20
+)
+
+// newest is the last limit of items, which are oldest first.
+func newest[T any](items []T, limit int) []T {
+	if len(items) > limit {
+		return items[len(items)-limit:]
+	}
+	return items
+}
+
+// invoiceTaxes is Stripe's breakdown of the invoice's tax, for status.
+func invoiceTaxes(result *stripeinternal.InvoiceResult) []stripev1alpha1.StripeInvoiceTax {
+	var out []stripev1alpha1.StripeInvoiceTax
+	for _, t := range result.Taxes {
+		if len(out) == maxStatusTaxes {
+			break
+		}
+		out = append(out, stripev1alpha1.StripeInvoiceTax{
+			Name: t.Name, Jurisdiction: t.Jurisdiction, Country: t.Country, State: t.State,
+			Rate: t.Rate, TaxableAmount: majorUnits(t.TaxableAmount), Amount: majorUnits(t.Amount),
+			TaxabilityReason: t.TaxabilityReason,
+		})
+	}
+	return out
+}
+
+// invoicePayments is the invoice's payments, oldest first, for status. An
+// invoice with more than status holds keeps its newest.
+func invoicePayments(result *stripeinternal.InvoiceResult) []stripev1alpha1.StripeInvoicePayment {
+	var out []stripev1alpha1.StripeInvoicePayment
+	for _, p := range newest(result.Payments, maxStatusPayments) {
+		payment := stripev1alpha1.StripeInvoicePayment{
+			ID: p.ID, Status: p.Status, Amount: majorUnits(p.Amount), Time: metav1.NewTime(p.Time),
+			FailureReason: string(p.FailureReason), Reference: p.Reference,
+		}
+		if m := p.Method; m != nil {
+			payment.Method = &stripev1alpha1.StripeInvoicePaymentMethod{
+				Type: m.Type, Brand: m.Brand, Last4: m.Last4, BankName: m.BankName,
+				StripePaymentMethodID: m.PaymentMethodID,
+			}
+		}
+		out = append(out, payment)
+	}
+	return out
+}
+
+// invoiceCreditNotes is the invoice's credit notes, oldest first, for
+// status.
+func invoiceCreditNotes(result *stripeinternal.InvoiceResult) []stripev1alpha1.StripeInvoiceCreditNote {
+	var out []stripev1alpha1.StripeInvoiceCreditNote
+	for _, n := range newest(result.CreditNotes, maxStatusCreditNotes) {
+		out = append(out, stripev1alpha1.StripeInvoiceCreditNote{
+			ID: n.ID, Number: n.Number, Status: n.Status, Amount: majorUnits(n.Amount),
+			IssuedAt: metav1.NewTime(n.IssuedAt), VoidedAt: metaTime(n.VoidedAt), Reason: n.Reason, Memo: n.Memo,
+		})
+	}
+	return out
+}
+
+// invoiceRefunds is the refunds of the invoice's payments, oldest first,
+// for status.
+func invoiceRefunds(result *stripeinternal.InvoiceResult) []stripev1alpha1.StripeInvoiceRefund {
+	var out []stripev1alpha1.StripeInvoiceRefund
+	for _, r := range newest(result.Refunds, maxStatusRefunds) {
+		out = append(out, stripev1alpha1.StripeInvoiceRefund{
+			ID: r.ID, Status: r.Status, Amount: majorUnits(r.Amount), Time: metav1.NewTime(r.Time),
+			PaymentID: r.PaymentID, CreditNoteID: r.CreditNoteID, Reason: r.Reason,
+		})
+	}
+	return out
+}
+
+// invoiceDisputes is the disputes of the invoice's payments, oldest first,
+// for status.
+//
+// Stripe keeps no time for when a dispute was lost or an inquiry closed. A
+// closed dispute Stripe gives no time for keeps the closedAt status
+// already has for it, and otherwise takes now: the first time it's read
+// closed, which Stripe's charge.dispute.closed event makes moments after.
+func invoiceDisputes(result *stripeinternal.InvoiceResult, had []stripev1alpha1.StripeInvoiceDispute, now time.Time) []stripev1alpha1.StripeInvoiceDispute {
+	closedAt := map[string]*metav1.Time{}
+	for _, d := range had {
+		closedAt[d.ID] = d.ClosedAt
+	}
+	var out []stripev1alpha1.StripeInvoiceDispute
+	for _, d := range newest(result.Disputes, maxStatusDisputes) {
+		dispute := stripev1alpha1.StripeInvoiceDispute{
+			ID: d.ID, Status: d.Status, Amount: majorUnits(d.Amount), OpenedAt: metav1.NewTime(d.OpenedAt),
+			PaymentID: d.PaymentID, Reason: d.Reason,
+		}
+		switch {
+		case !d.Closed:
+		case !d.ClosedAt.IsZero():
+			dispute.ClosedAt = metaTime(d.ClosedAt)
+		case closedAt[d.ID] != nil:
+			dispute.ClosedAt = closedAt[d.ID]
+		default:
+			dispute.ClosedAt = metaTime(now.Truncate(time.Second))
+		}
+		out = append(out, dispute)
+	}
+	return out
+}
+
 // applyInvoiceState copies where the invoice stands in Stripe into status.
-func applyInvoiceState(s *stripev1alpha1.StripeInvoiceStatus, inv *stripev1alpha1.StripeInvoice, result *stripeinternal.InvoiceResult) {
+//
+// now dates a dispute Stripe has closed without saying when: see
+// invoiceDisputes.
+func applyInvoiceState(s *stripev1alpha1.StripeInvoiceStatus, inv *stripev1alpha1.StripeInvoice, result *stripeinternal.InvoiceResult, now time.Time) {
 	s.State = invoiceState(result.Status)
 	s.Number = result.Number
 	s.HostedInvoiceURL = result.HostedInvoiceURL
 	s.FinalizedAt = metaTime(result.FinalizedAt)
 	s.PaidAt = metaTime(result.PaidAt)
 	s.DueDate = metaTime(result.DueDate)
+	s.VoidedAt = metaTime(result.VoidedAt)
+	s.MarkedUncollectibleAt = metaTime(result.MarkedUncollectibleAt)
+	s.Payments = invoicePayments(result)
+	s.CreditNotes = invoiceCreditNotes(result)
+	s.Refunds = invoiceRefunds(result)
+	s.Disputes = invoiceDisputes(result, s.Disputes, now)
 	s.AmountPaid = majorUnits(result.AmountPaid)
 	s.AmountRemaining = majorUnits(result.AmountRemaining)
 	if invoiceFinalized(&stripev1alpha1.StripeInvoice{Status: *s}) {
