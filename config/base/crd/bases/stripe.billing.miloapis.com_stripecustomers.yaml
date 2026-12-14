@@ -86,6 +86,60 @@ spec:
           status:
             description: StripeCustomerStatus defines the observed state of a StripeCustomer.
             properties:
+              balance:
+                description: |-
+                  Balance is the Stripe customer's balance, which Stripe carries onto
+                  their next invoice, as a signed decimal string in the customer's
+                  currency. It's signed as Stripe signs it: positive for what the
+                  customer owes, negative for credit. Unset until it's been read.
+                type: string
+              balanceTransactions:
+                description: |-
+                  BalanceTransactions are the changes Stripe made to the balance, the
+                  newest 100, oldest first.
+                items:
+                  description: |-
+                    StripeCustomerBalanceTransaction is one change to a Stripe customer's
+                    balance.
+                  properties:
+                    amount:
+                      description: |-
+                        Amount is the change, as a signed decimal string: negative for
+                        credit given to the customer, positive for a debit.
+                      type: string
+                    description:
+                      description: Description is the note staff or Stripe gave the
+                        change.
+                      type: string
+                    id:
+                      description: ID is Stripe's customer balance transaction ID.
+                      minLength: 1
+                      type: string
+                    invoice:
+                      description: Invoice is the Stripe invoice the change belongs
+                        to, if any.
+                      type: string
+                    time:
+                      description: Time is when the change was made.
+                      format: date-time
+                      type: string
+                    type:
+                      description: |-
+                        Type is Stripe's type for the change, in Stripe's own words, such
+                        as "adjustment", "applied_to_invoice", "credit_note",
+                        "invoice_overpaid" or "invoice_too_small".
+                      type: string
+                  required:
+                  - amount
+                  - id
+                  - time
+                  - type
+                  type: object
+                maxItems: 100
+                type: array
+                x-kubernetes-list-map-keys:
+                - id
+                x-kubernetes-list-type: map
               conditions:
                 description: Conditions represent the latest available observations.
                 items:

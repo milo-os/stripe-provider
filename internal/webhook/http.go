@@ -68,11 +68,16 @@ type Webhook struct {
 	// Recorder records activity timeline Events on PaymentMethods when
 	// setup succeeds or fails. Nil records nothing.
 	Recorder record.EventRecorder
+
+	// invoicesPaidBy returns the Stripe invoices a PaymentIntent paid. Nil
+	// asks Stripe; tests stand in for it.
+	invoicesPaidBy func(ctx context.Context, paymentIntentID string) ([]string, error)
 }
 
 // NewStripeWebhook wires the standard Stripe webhook: signature
-// verification + dedupe + dispatch on setup_intent.* and invoice.sent
-// events.
+// verification + dedupe + dispatch on setup_intent.*, invoice.*, and the
+// credit note, refund, dispute and customer events that have an invoice
+// or a customer's balance read again.
 func NewStripeWebhook(c client.Client, providerConfigName string) *Webhook {
 	wh := &Webhook{
 		Client:             c,
@@ -215,6 +220,26 @@ func (wh *Webhook) dispatch(ctx context.Context, event *stripego.Event) Response
 		"invoice.voided", "invoice.marked_uncollectible", "invoice.deleted", "invoice.updated":
 		if err := wh.refreshStripeInvoice(ctx, event); err != nil {
 			log.Error(err, "refreshing StripeInvoice", "id", event.ID, "type", event.Type)
+			return InternalServerErrorResponse()
+		}
+		return OkResponse()
+	case "credit_note.created", "credit_note.updated", "credit_note.voided":
+		if err := wh.refreshCreditNoteInvoice(ctx, event); err != nil {
+			log.Error(err, "refreshing a credit note's StripeInvoice", "id", event.ID, "type", event.Type)
+			return InternalServerErrorResponse()
+		}
+		return OkResponse()
+	case "charge.refunded", "charge.refund.updated", "refund.created", "refund.updated", "refund.failed",
+		"charge.dispute.created", "charge.dispute.updated", "charge.dispute.closed",
+		"charge.dispute.funds_withdrawn", "charge.dispute.funds_reinstated":
+		if err := wh.refreshPaymentInvoices(ctx, event); err != nil {
+			log.Error(err, "refreshing a payment's StripeInvoices", "id", event.ID, "type", event.Type)
+			return InternalServerErrorResponse()
+		}
+		return OkResponse()
+	case "customer.updated":
+		if err := wh.refreshCustomerBalance(ctx, event); err != nil {
+			log.Error(err, "refreshing a StripeCustomer's balance", "id", event.ID)
 			return InternalServerErrorResponse()
 		}
 		return OkResponse()

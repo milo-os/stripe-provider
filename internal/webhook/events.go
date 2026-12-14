@@ -9,6 +9,7 @@ import (
 	"k8s.io/client-go/tools/record"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
+	stripeinternal "go.miloapis.com/stripe-provider/internal/stripe"
 )
 
 // eventRecorderName is the component the activity timeline shows as the
@@ -63,32 +64,7 @@ func failedEventDetail(pm *billingv1alpha1.PaymentMethod, si *setupIntentPayload
 		billingv1alpha1.EventAnnotationBillingAccount: pm.Spec.BillingAccountRef.Name,
 	}
 	if si.LastSetupError != nil {
-		detail[billingv1alpha1.EventAnnotationDeclineReason] = string(setupDeclineReason(si.LastSetupError.Code, si.LastSetupError.DeclineCode))
+		detail[billingv1alpha1.EventAnnotationDeclineReason] = string(stripeinternal.DeclineReason(si.LastSetupError.Code, si.LastSetupError.DeclineCode))
 	}
 	return detail
-}
-
-// setupDeclineReason maps the error Stripe gave for a failed SetupIntent
-// onto billing's normalized DeclineReason. Stripe's codes never reach the
-// timeline.
-func setupDeclineReason(code, declineCode string) billingv1alpha1.DeclineReason {
-	is := func(codes ...string) bool {
-		for _, c := range codes {
-			if code == c || declineCode == c {
-				return true
-			}
-		}
-		return false
-	}
-	switch {
-	case is("insufficient_funds"):
-		return billingv1alpha1.DeclineReasonInsufficientFunds
-	case is("expired_card"):
-		return billingv1alpha1.DeclineReasonExpiredCard
-	case is("authentication_required", "setup_intent_authentication_failure"):
-		return billingv1alpha1.DeclineReasonAuthenticationRequired
-	case is("processing_error", "issuer_not_available", "try_again_later", "reenter_transaction"):
-		return billingv1alpha1.DeclineReasonProcessingError
-	}
-	return billingv1alpha1.DeclineReasonDeclined
 }
