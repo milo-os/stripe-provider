@@ -138,6 +138,12 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "name", "BillingInvoice")
 		os.Exit(1)
 	}
+	// What the separate invoices staff are preparing would come to, with
+	// tax.
+	if err = (&controller.InvoiceDraftPreviewReconciler{ProviderConfigName: providerConfigName}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "name", "InvoiceDraftPreview")
+		os.Exit(1)
+	}
 
 	// Register the Stripe webhook on the manager's shared webhook
 	// server (port webhookPort, TLS via webhookCertDir). Public

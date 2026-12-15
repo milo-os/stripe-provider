@@ -648,6 +648,24 @@ openmeter-provider doesn't project these Stripe invoices as invoices made
 in Stripe: it skips the Stripe invoice of every `StripeInvoice` whose source
 is `Billing`.
 
+### Invoice draft previews
+
+While staff prepare a separate invoice in billing (an `InvoiceDraft` with
+`spec.send: Manual`), the invoice draft preview controller works out what it
+would come to with tax. For each generation of the draft that has lines, it
+creates a `StripeInvoice` with purpose `Preview`, named
+`preview-<draft>-<generation>` and owned by the draft. Its lines are built
+as [billing's invoices](#billings-invoices) are, so a preview is what would
+be billed. Nothing is created in Stripe.
+
+It copies Stripe's tax, tax per line, total, starting balance and amount due
+to the draft's `status.preview`, with the generation they're for. When they
+can't be worked out, or Stripe's amounts differ from the lines', it says why
+in `status.preview.message`, and replaces that once they can. The upcoming
+invoice billing builds isn't previewed.
+
+The controller doesn't start where billing's `InvoiceDraft` isn't served.
+
 ### Preview controller
 
 Reconciles `StripeInvoice`s with `purpose: Preview` or `PreviewDraft`. See
