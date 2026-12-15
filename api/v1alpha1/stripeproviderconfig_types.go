@@ -50,6 +50,15 @@ type StripeProviderConfigSpec struct {
 	//
 	// +kubebuilder:validation:Optional
 	HostedSetup *HostedSetupConfig `json:"hostedSetup,omitempty"`
+
+	// CustomChargePricing names the ServicePricing, in milo-system, that a
+	// billing Invoice's line with no pricing of its own, such as a line
+	// staff added, is written under. When unset, such an invoice waits
+	// with reason LineWithoutPricing.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=253
+	CustomChargePricing string `json:"customChargePricing,omitempty"`
 }
 
 // HostedSetupConfig holds the pages Stripe Checkout returns people to.

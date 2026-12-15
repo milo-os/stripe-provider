@@ -448,6 +448,29 @@ var _ = Describe("StripeInvoice", func() {
 		bad.Spec.Lines[0].Tax = &stripev1alpha1.StripeInvoiceLineTax{Code: "txcd_10000000", Taxable: ptr.To(false)}
 		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, bad))).To(BeTrue(), "a code on a line that isn't taxable")
 
+		bad = invoice("both-discounts", "acme", "rack-v1", stripev1alpha1.StripeInvoicePurposePreview)
+		bad.Spec.Lines[0].DiscountPercent, bad.Spec.Lines[0].DiscountAmount = "10", "1.00"
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, bad))).To(BeTrue(), "a percentage and an amount off")
+
+		bad = invoice("discounted-credit", "acme", "rack-v1", stripev1alpha1.StripeInvoicePurposePreview)
+		bad.Spec.Lines[0].UnitAmount, bad.Spec.Lines[0].Amount = "-10.00", "-10.00"
+		bad.Spec.Lines[0].DiscountPercent, bad.Spec.Lines[0].DiscountAmount = "", "1.00"
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, bad))).To(BeTrue(), "a discounted credit")
+
+		bad = invoice("half-negative", "acme", "rack-v1", stripev1alpha1.StripeInvoicePurposePreview)
+		bad.Spec.Lines[0].UnitAmount, bad.Spec.Lines[0].Amount = "10.00", "-10.00"
+		bad.Spec.Lines[0].DiscountPercent = ""
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, bad))).To(BeTrue(), "a negative amount at a positive unit price")
+
+		credit := invoice("credit", "acme", "rack-v1", stripev1alpha1.StripeInvoicePurposePreview)
+		credit.Spec.Lines[0].UnitAmount, credit.Spec.Lines[0].Amount = "-10.00", "-10.00"
+		credit.Spec.Lines[0].DiscountPercent = ""
+		Expect(k8sClient.Create(ctx, credit)).To(Succeed(), "a credit")
+
+		amountOff := invoice("amount-off", "acme", "rack-v1", stripev1alpha1.StripeInvoicePurposePreview)
+		amountOff.Spec.Lines[0].DiscountPercent, amountOff.Spec.Lines[0].DiscountAmount = "", "1.25"
+		Expect(k8sClient.Create(ctx, amountOff)).To(Succeed(), "an amount off")
+
 		ok := invoice("immutable", "acme", "rack-v1", stripev1alpha1.StripeInvoicePurposePreview)
 		Expect(k8sClient.Create(ctx, ok)).To(Succeed())
 		ok.Spec.Lines[0].Quantity = "2"

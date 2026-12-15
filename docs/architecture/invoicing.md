@@ -11,6 +11,7 @@
   - [Product controller](#product-controller)
   - [Invoice controller](#invoice-controller)
   - [Invoice numbers](#invoice-numbers)
+  - [Billing's invoices](#billings-invoices)
   - [Preview controller](#preview-controller)
   - [Webhooks](#webhooks)
 - [The Invoice Lifecycle](#the-invoice-lifecycle)
@@ -19,6 +20,7 @@
   - [Service periods](#service-periods)
   - [Tax](#tax)
   - [Discounts](#discounts)
+  - [Credits](#credits)
   - [Notes and metadata](#notes-and-metadata)
   - [Checking amounts](#checking-amounts)
 - [Previews](#previews)
@@ -52,6 +54,12 @@ stripe-provider gains two resources:
 openmeter-provider turns OpenMeter's draft invoices into `StripeInvoice`s
 and reports Stripe's results back to OpenMeter. stripe-provider never calls
 OpenMeter.
+
+Billing is taking over building invoices from OpenMeter (billing's
+[billing-built invoices][billing-built] enhancement). An invoice billing
+builds is a billing `Invoice` with `spec.lines`, and stripe-provider writes
+it through a `StripeInvoice` of its own. See [Billing's
+invoices](#billings-invoices).
 
 ## Where Each Piece Lives
 
@@ -158,7 +166,7 @@ spec:
       tax:
         code: txcd_...        # optional; the Product's when empty
         taxable: true
-      discountPercent: "10"   # optional
+      discountPercent: "10"   # optional; or discountAmount: "12.50", not both
       note: Install delayed a week at the customer's request
       metadata:               # ours, copied onto the Stripe line
         servicePricing: cabling-v2
@@ -596,6 +604,46 @@ a random prefix because numbering failed. Without `invoiceNumbers`, Stripe's
 random prefixes are left alone. The design is billing's
 [invoice numbers enhancement](https://github.com/milo-os/billing/blob/main/docs/enhancements/invoice-numbers.md).
 
+### Billing's invoices
+
+Billing creates an `Invoice` with `spec.lines` when it sends an invoice
+draft. The billing invoice controller keeps one `StripeInvoice` per such
+`Invoice`, named `billing-<invoice>` and owned by it, with purpose
+`Invoice`, source `Billing` (the `Invoice`'s name, written to the Stripe
+invoice's `milo_invoice` metadata, with `milo_billing_account`) and
+`finalize: true`. The invoice controller above writes and finalizes it like
+any other: the `Invoice`'s lines never change, so there's nothing to wait
+for once Stripe's amounts match.
+
+Each `Invoice` line becomes one `StripeInvoice` line, keyed `line-001` on:
+
+- its pricing, or the `StripeProviderConfig`'s `customChargePricing` for a
+  line with none, such as one staff added. With neither, the `Invoice`
+  waits with reason `LineWithoutPricing`;
+- its quantity and unit price when they come to its amount, else its
+  quantity at the unit price that does, else 1 × its amount;
+- its billed period with the end included, or the invoice's period;
+- its tax code, and its discount as `discountAmount`;
+- a credit (a negative line) at its amount after its discount, undiscounted;
+- metadata: `service_pricing`, `line_source`, and `service_key`, `rate` and
+  `sku` when set.
+
+A line with neither quantity nor amount is left off. An `Invoice` with more
+than 250 lines, Stripe's limit, waits with reason `TooManyLines`, and one
+with nothing to bill with `NothingToBill`.
+
+What Stripe reports on the `StripeInvoice` is copied onto the `Invoice`'s
+status as openmeter-provider projects its invoices: the phase (`Open`, then
+`PastDue` once its due date passes; `Paid`; `Void`, which a written-off
+invoice also shows, with its unpaid balance still due), total, amounts paid
+and due, due date, paid date, number and hosted invoice link. `Ready` is
+True once it's in Stripe, and otherwise carries the `StripeInvoice`'s
+reason, such as `WaitingForProduct`.
+
+openmeter-provider doesn't project these Stripe invoices as invoices made
+in Stripe: it skips the Stripe invoice of every `StripeInvoice` whose source
+is `Billing`.
+
 ### Preview controller
 
 Reconciles `StripeInvoice`s with `purpose: Preview` or `PreviewDraft`. See
@@ -735,11 +783,27 @@ don't print metadata.
 ### Discounts
 
 - `discountPercent` becomes a coupon on the item (`discounts[].coupon`).
-- Coupons are standing, one per percentage, with fixed IDs
-  (`datum-pct-10`), created on first use. They're never created per invoice.
-- No negative lines: Stripe Tax won't calculate an invoice with them. A
-  source that needs a credit uses a coupon or a credit note after
-  finalization.
+- `discountAmount` becomes a coupon for that amount off, in the invoice's
+  currency. Usage discounts come from pricing, already worked out, and
+  rounded separately from the amount, so a percentage wouldn't land on the
+  same cent.
+- Coupons are standing, one per percentage or amount, with fixed IDs
+  (`datum-pct-10`, `datum-off-usd-1250`), created on first use. They're
+  never created per invoice.
+
+### Credits
+
+A line with a negative `amount` and `unitAmount` is a credit: a period
+already billed that was given back. Stripe won't put a negative amount on a
+Product's price, so it's written without `price_data`, at
+`unit_amount_decimal`, with its Product's tax code (or its own) as
+`tax_code` and its Product in `datum_product` metadata. It can't be
+discounted: the source writes it at its amount after its discount.
+
+Stripe takes a negative item on a draft with automatic tax, and calculates
+the draft's tax with status `complete`. How Stripe Tax spreads a credit's
+tax where we collect is still to be checked (see [Open
+Questions](#open-questions)).
 
 ### Notes and metadata
 
@@ -935,6 +999,10 @@ Alerts:
 - **Payment events in openmeter-provider.** It polls Stripe for invoice
   status today. It could read `StripeInvoice` status instead, which would
   remove its own Stripe calls for OpenMeter's invoices.
+- **Tax on credits.** A negative line was checked in Stripe's sandbox, where
+  nothing is collected. Whether Stripe Tax reduces the tax by the credit's
+  share where we're registered is to be checked before credits reach
+  customers.
 - **Where previews live.** A `StripeInvoice` per preview is simple but
   writes to etcd for every preview. If previews are frequent, an aggregated
   API or a direct call may suit better.
@@ -954,3 +1022,4 @@ Alerts:
   [idempotent requests](https://docs.stripe.com/api/idempotent_requests)
 
 [enhancement]: https://github.com/datum-cloud/enhancements/blob/main/enhancements/platform/billing/stripe-invoicing/README.md
+[billing-built]: https://github.com/milo-os/billing/blob/main/docs/enhancements/billing-built-invoices.md

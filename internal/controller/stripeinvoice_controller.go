@@ -229,8 +229,14 @@ func (r *StripeInvoiceReconciler) invoiceDraft(ctx context.Context, inv *stripev
 			return nil, nil, err
 		}
 		draft.Description = inv.Spec.Memo
-		if src := inv.Spec.Source; src != nil && src.System == stripev1alpha1.StripeInvoiceSourceOpenMeter {
-			draft.Metadata[stripeinternal.MetadataOpenMeterInvoiceID] = src.InvoiceID
+		if src := inv.Spec.Source; src != nil {
+			switch src.System {
+			case stripev1alpha1.StripeInvoiceSourceOpenMeter:
+				draft.Metadata[stripeinternal.MetadataOpenMeterInvoiceID] = src.InvoiceID
+			case stripev1alpha1.StripeInvoiceSourceBilling:
+				draft.Metadata[stripeinternal.MetadataMiloInvoice] = src.InvoiceID
+				draft.Metadata[stripeinternal.MetadataMiloBillingAccount] = inv.Spec.BillingAccountRef.Name
+			}
 		}
 	}
 	for _, l := range inv.Spec.Lines {
@@ -271,6 +277,9 @@ func (r *StripeInvoiceReconciler) invoiceDraft(ctx context.Context, inv *stripev
 		}
 		if l.DiscountPercent != "" {
 			line.DiscountPercent = decimal.RequireFromString(l.DiscountPercent)
+		}
+		if l.DiscountAmount != "" {
+			line.DiscountAmount = decimal.RequireFromString(l.DiscountAmount)
 		}
 		draft.Lines = append(draft.Lines, line)
 	}

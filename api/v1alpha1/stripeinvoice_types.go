@@ -134,12 +134,18 @@ type StripeInvoiceSpec struct {
 
 // StripeInvoiceSourceSystem names the system that made an invoice.
 //
-// +kubebuilder:validation:Enum=OpenMeter
+// +kubebuilder:validation:Enum=OpenMeter;Billing
 type StripeInvoiceSourceSystem string
 
-// StripeInvoiceSourceOpenMeter is an invoice OpenMeter assembled. Its ID is
-// written to the Stripe invoice's "om_invoice_id" metadata.
-const StripeInvoiceSourceOpenMeter StripeInvoiceSourceSystem = "OpenMeter"
+const (
+	// StripeInvoiceSourceOpenMeter is an invoice OpenMeter assembled. Its
+	// ID is written to the Stripe invoice's "om_invoice_id" metadata.
+	StripeInvoiceSourceOpenMeter StripeInvoiceSourceSystem = "OpenMeter"
+	// StripeInvoiceSourceBilling is an invoice billing built: a billing
+	// Invoice with lines, in the same namespace. Its ID is the Invoice's
+	// name, written to the Stripe invoice's "milo_invoice" metadata.
+	StripeInvoiceSourceBilling StripeInvoiceSourceSystem = "Billing"
+)
 
 // StripeInvoiceSource is where an invoice came from.
 type StripeInvoiceSource struct {
@@ -159,6 +165,9 @@ type StripeInvoiceSource struct {
 // StripeInvoiceLine is one charge: an invoice item in Stripe.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.tax) || !has(self.tax.taxable) || self.tax.taxable || !has(self.tax.code)",message="tax.code can't be set on a line that isn't taxable"
+// +kubebuilder:validation:XValidation:rule="!has(self.discountPercent) || !has(self.discountAmount)",message="a line has a discountPercent or a discountAmount, not both"
+// +kubebuilder:validation:XValidation:rule="!self.amount.startsWith('-') || (!has(self.discountPercent) && !has(self.discountAmount))",message="a negative line can't be discounted"
+// +kubebuilder:validation:XValidation:rule="self.amount.startsWith('-') == self.unitAmount.startsWith('-')",message="a negative line has a negative unitAmount"
 type StripeInvoiceLine struct {
 	// Key identifies the line within the invoice, and is kept on the
 	// Stripe line's metadata.
@@ -188,17 +197,21 @@ type StripeInvoiceLine struct {
 	Quantity string `json:"quantity"`
 
 	// UnitAmount is the price of one, before discounts, as a decimal
-	// string in the currency (e.g. "300.00").
+	// string in the currency (e.g. "300.00"). Negative for a credit.
 	//
 	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:Pattern=`^(0|[1-9][0-9]*)(\.[0-9]+)?$`
+	// +kubebuilder:validation:Pattern=`^-?(0|[1-9][0-9]*)(\.[0-9]+)?$`
 	UnitAmount string `json:"unitAmount"`
 
 	// Amount is what the line should come to before discounts: what the
-	// source charged. Stripe's amount is checked against it.
+	// source charged. Stripe's amount is checked against it. Negative for
+	// a credit, which reduces what the invoice charges. Stripe won't put a
+	// negative amount on a Product's price, so a negative line is written
+	// without its Product, taxed by its Product's tax code and with the
+	// Product in its metadata, and can't be discounted.
 	//
 	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:Pattern=`^(0|[1-9][0-9]*)(\.[0-9]+)?$`
+	// +kubebuilder:validation:Pattern=`^-?(0|[1-9][0-9]*)(\.[0-9]+)?$`
 	Amount string `json:"amount"`
 
 	// Period is the service period the charge is for. Revenue Recognition
@@ -218,6 +231,15 @@ type StripeInvoiceLine struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:Pattern=`^(100|[1-9]?[0-9])(\.[0-9]{1,2})?$`
 	DiscountPercent string `json:"discountPercent,omitempty"`
+
+	// DiscountAmount is an amount taken off the line, as a decimal string
+	// in the currency, at most two decimal places (e.g. "12.50"). It's a
+	// Stripe coupon for that amount off on the line. A line has a
+	// discountPercent or a discountAmount, not both.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Pattern=`^(0|[1-9][0-9]*)(\.[0-9]{1,2})?$`
+	DiscountAmount string `json:"discountAmount,omitempty"`
 
 	// Note is for staff and finance, kept in the line's metadata. It's
 	// never printed on the invoice.
