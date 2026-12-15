@@ -36,6 +36,12 @@ const (
 	// assembled, the key OpenMeter's own Stripe integration used, so
 	// openmeter-provider matches the Stripe invoice to OpenMeter's.
 	MetadataOpenMeterInvoiceID = "om_invoice_id"
+	// MetadataMiloInvoice and MetadataMiloBillingAccount name, on an
+	// invoice billing built, its billing Invoice and BillingAccount: the
+	// keys openmeter-provider writes on the invoices it projects, so staff
+	// search Stripe the same way for every invoice.
+	MetadataMiloInvoice        = "milo_invoice"
+	MetadataMiloBillingAccount = "milo_billing_account"
 	// MetadataLineHash is a hash of everything a line is written from, on
 	// its invoice item, so a line whose spec changed is rewritten.
 	MetadataLineHash = "datum_line_hash"
@@ -109,6 +115,9 @@ type InvoiceLine struct {
 	ProductTaxCode string
 	// DiscountPercent is taken off the line when positive.
 	DiscountPercent decimal.Decimal
+	// DiscountAmount, in the currency's major unit, is taken off the line
+	// when positive.
+	DiscountAmount decimal.Decimal
 	// Note is for staff, kept in the item's metadata.
 	Note string
 	// Metadata is stamped on the item, each key prefixed "datum_", with
@@ -129,6 +138,14 @@ func (l InvoiceLine) taxOverride() string {
 		return ""
 	}
 	return l.TaxCode
+}
+
+// withoutProduct reports whether the line is written without price_data,
+// so without its Product: it has a tax code of its own (see taxOverride),
+// or it's a credit, which a Product's price can't be. Its Product is kept
+// in its metadata as datum_product, and it's taxed by writtenTaxCode.
+func (l InvoiceLine) withoutProduct() bool {
+	return l.taxOverride() != "" || l.UnitAmount.IsNegative()
 }
 
 // writtenTaxCode is the tax code the line is written with: its own, else
@@ -267,14 +284,16 @@ func (c *Client) PreviewInvoice(ctx context.Context, d InvoiceDraft) (*InvoiceRe
 			},
 			Metadata: lineMetadata(l),
 		}
-		if code := l.taxOverride(); code != "" {
+		if l.withoutProduct() {
 			// Without price_data the item has no currency of its own, and a
 			// preview has no invoice for it to take one from, so Stripe
 			// refuses it. A draft's items take the draft's.
 			item.Currency = stripego.String(strings.ToLower(d.Currency))
 			item.UnitAmountDecimal = stripeDecimal(minorUnits(l.UnitAmount))
 			item.TaxBehavior = stripego.String("exclusive")
-			item.TaxCode = stripego.String(code)
+			if code := l.writtenTaxCode(); code != "" {
+				item.TaxCode = stripego.String(code)
+			}
 		} else {
 			item.PriceData = &stripego.InvoiceCreatePreviewInvoiceItemPriceDataParams{
 				Currency:          stripego.String(strings.ToLower(d.Currency)),
@@ -283,11 +302,11 @@ func (c *Client) PreviewInvoice(ctx context.Context, d InvoiceDraft) (*InvoiceRe
 				UnitAmountDecimal: stripeDecimal(minorUnits(l.UnitAmount)),
 			}
 		}
-		if l.DiscountPercent.IsPositive() {
-			coupon, err := c.ensureCoupon(ctx, l.DiscountPercent)
-			if err != nil {
-				return nil, err
-			}
+		coupon, err := c.lineCoupon(ctx, l, d.Currency)
+		if err != nil {
+			return nil, err
+		}
+		if coupon != "" {
 			item.Discounts = []*stripego.InvoiceCreatePreviewInvoiceItemDiscountParams{{Coupon: stripego.String(coupon)}}
 		}
 		params.InvoiceItems = append(params.InvoiceItems, item)
@@ -481,10 +500,12 @@ func (c *Client) syncLines(ctx context.Context, id string, d InvoiceDraft) error
 			},
 			Metadata: lineMetadata(l),
 		}
-		if code := l.taxOverride(); code != "" {
+		if l.withoutProduct() {
 			item.UnitAmountDecimal = stripeDecimal(minorUnits(l.UnitAmount))
 			item.TaxBehavior = stripego.String("exclusive")
-			item.TaxCode = stripego.String(code)
+			if code := l.writtenTaxCode(); code != "" {
+				item.TaxCode = stripego.String(code)
+			}
 		} else {
 			item.PriceData = &stripego.InvoiceItemCreatePriceDataParams{
 				Currency:          stripego.String(strings.ToLower(d.Currency)),
@@ -493,11 +514,11 @@ func (c *Client) syncLines(ctx context.Context, id string, d InvoiceDraft) error
 				UnitAmountDecimal: stripeDecimal(minorUnits(l.UnitAmount)),
 			}
 		}
-		if l.DiscountPercent.IsPositive() {
-			coupon, err := c.ensureCoupon(ctx, l.DiscountPercent)
-			if err != nil {
-				return err
-			}
+		coupon, err := c.lineCoupon(ctx, l, d.Currency)
+		if err != nil {
+			return err
+		}
+		if coupon != "" {
 			item.Discounts = []*stripego.InvoiceItemCreateDiscountParams{{Coupon: stripego.String(coupon)}}
 		}
 		// The revision and hash are in the key, so a line written again,
@@ -758,9 +779,47 @@ func (c *Client) ensureCoupon(ctx context.Context, percent decimal.Decimal) (str
 	return id, nil
 }
 
+// lineCoupon is the coupon for the line's discount, "" for none.
+func (c *Client) lineCoupon(ctx context.Context, l InvoiceLine, currency string) (string, error) {
+	switch {
+	case l.DiscountPercent.IsPositive():
+		return c.ensureCoupon(ctx, l.DiscountPercent)
+	case l.DiscountAmount.IsPositive():
+		return c.ensureAmountCoupon(ctx, l.DiscountAmount, currency)
+	}
+	return "", nil
+}
+
+// ensureAmountCoupon returns the standing coupon for an amount off in a
+// currency, creating it on first use. Its ID is fixed, so it's never made
+// twice.
+func (c *Client) ensureAmountCoupon(ctx context.Context, amount decimal.Decimal, currency string) (string, error) {
+	cur := strings.ToLower(currency)
+	cents := minorUnits(amount).Round(0)
+	id := "datum-off-" + cur + "-" + cents.String()
+	if _, err := c.api.V1Coupons.Retrieve(ctx, id, &stripego.CouponRetrieveParams{}); err == nil {
+		return id, nil
+	} else if !isResourceMissing(err) {
+		return "", fmt.Errorf("retrieving Stripe coupon %s: %w", id, err)
+	}
+	_, err := c.api.V1Coupons.Create(ctx, &stripego.CouponCreateParams{
+		ID:        stripego.String(id),
+		Name:      stripego.String(amount.StringFixed(2) + " " + strings.ToUpper(cur) + " off"),
+		AmountOff: stripego.Int64(cents.IntPart()),
+		Currency:  stripego.String(cur),
+		Duration:  stripego.String("forever"),
+	})
+	var stripeErr *stripego.Error
+	if err != nil && (!errors.As(err, &stripeErr) || stripeErr.Code != stripego.ErrorCodeResourceAlreadyExists) {
+		// Another reconcile creating the same coupon isn't a failure.
+		return "", fmt.Errorf("creating Stripe coupon %s: %w", id, err)
+	}
+	return id, nil
+}
+
 func lineMetadata(l InvoiceLine) map[string]string {
 	md := map[string]string{MetadataLineKey: l.Key, MetadataLineHash: l.hash()}
-	if l.taxOverride() != "" {
+	if l.withoutProduct() {
 		// Written without price_data, so without its Product: kept here.
 		md["datum_product"] = l.ProductID
 	}
@@ -785,6 +844,10 @@ func (l InvoiceLine) hash() string {
 	fmt.Fprintf(&b, "%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%d\x00%s\x00%s\x00%s",
 		l.Key, l.Description, l.ProductID, l.Quantity.String(), l.UnitAmount.String(),
 		l.Start.Unix(), l.End.Unix(), l.TaxCode, l.DiscountPercent.String(), l.Note)
+	if l.DiscountAmount.IsPositive() {
+		// Only when set, so lines written before it keep their hashes.
+		fmt.Fprintf(&b, "\x00off=%s", l.DiscountAmount.String())
+	}
 	for _, k := range keys {
 		fmt.Fprintf(&b, "\x00%s=%s", k, l.Metadata[k])
 	}

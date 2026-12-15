@@ -10,7 +10,7 @@ require (
 	github.com/prometheus/client_golang v1.25.0
 	github.com/shopspring/decimal v1.4.0
 	github.com/stripe/stripe-go/v87 v87.1.0
-	go.miloapis.com/billing v0.17.0
+	go.miloapis.com/billing v0.18.1-0.20261215094631-62972f2eff3c
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4

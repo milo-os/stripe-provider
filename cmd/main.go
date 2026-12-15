@@ -132,6 +132,12 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "name", "StripeInvoice")
 		os.Exit(1)
 	}
+	// The invoices billing builds, written to Stripe through a
+	// StripeInvoice each.
+	if err = (&controller.BillingInvoiceReconciler{ProviderConfigName: providerConfigName}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "name", "BillingInvoice")
+		os.Exit(1)
+	}
 
 	// Register the Stripe webhook on the manager's shared webhook
 	// server (port webhookPort, TLS via webhookCertDir). Public

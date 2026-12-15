@@ -117,13 +117,25 @@ spec:
                     amount:
                       description: |-
                         Amount is what the line should come to before discounts: what the
-                        source charged. Stripe's amount is checked against it.
-                      pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+                        source charged. Stripe's amount is checked against it. Negative for
+                        a credit, which reduces what the invoice charges. Stripe won't put a
+                        negative amount on a Product's price, so a negative line is written
+                        without its Product, taxed by its Product's tax code and with the
+                        Product in its metadata, and can't be discounted.
+                      pattern: ^-?(0|[1-9][0-9]*)(\.[0-9]+)?$
                       type: string
                     description:
                       description: Description is what the invoice calls the charge.
                       maxLength: 500
                       minLength: 1
+                      type: string
+                    discountAmount:
+                      description: |-
+                        DiscountAmount is an amount taken off the line, as a decimal string
+                        in the currency, at most two decimal places (e.g. "12.50"). It's a
+                        Stripe coupon for that amount off on the line. A line has a
+                        discountPercent or a discountAmount, not both.
+                      pattern: ^(0|[1-9][0-9]*)(\.[0-9]{1,2})?$
                       type: string
                     discountPercent:
                       description: |-
@@ -208,8 +220,8 @@ spec:
                     unitAmount:
                       description: |-
                         UnitAmount is the price of one, before discounts, as a decimal
-                        string in the currency (e.g. "300.00").
-                      pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+                        string in the currency (e.g. "300.00"). Negative for a credit.
+                      pattern: ^-?(0|[1-9][0-9]*)(\.[0-9]+)?$
                       type: string
                   required:
                   - amount
@@ -224,6 +236,14 @@ spec:
                   - message: tax.code can't be set on a line that isn't taxable
                     rule: '!has(self.tax) || !has(self.tax.taxable) || self.tax.taxable
                       || !has(self.tax.code)'
+                  - message: a line has a discountPercent or a discountAmount, not
+                      both
+                    rule: '!has(self.discountPercent) || !has(self.discountAmount)'
+                  - message: a negative line can't be discounted
+                    rule: '!self.amount.startsWith(''-'') || (!has(self.discountPercent)
+                      && !has(self.discountAmount))'
+                  - message: a negative line has a negative unitAmount
+                    rule: self.amount.startsWith('-') == self.unitAmount.startsWith('-')
                 maxItems: 250
                 minItems: 1
                 type: array
@@ -260,6 +280,7 @@ spec:
                     description: System is the source.
                     enum:
                     - OpenMeter
+                    - Billing
                     type: string
                 required:
                 - invoiceId

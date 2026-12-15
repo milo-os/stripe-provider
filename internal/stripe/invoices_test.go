@@ -720,3 +720,65 @@ func TestEnsureDraftInvoice_SubtotalIsBeforeDiscounts(t *testing.T) {
 		t.Errorf("subtotal %d, discount %d; want 63000 before the 4950 discount", res.Subtotal, res.Discount)
 	}
 }
+
+func TestEnsureDraftInvoice_CreditsAndAmountsOff(t *testing.T) {
+	f := &fakeInvoices{
+		coupons: map[string]bool{},
+		drafts:  `{"object":"list","data":[],"has_more":false}`,
+		lines:   `{"object":"list","data":[],"has_more":false}`,
+		invoice: `{"id":"in_1","object":"invoice","status":"draft","lines":{"object":"list","data":[],"has_more":false}}`,
+	}
+	d := rackDraft()
+	d.Lines = []InvoiceLine{
+		{
+			Key: "usage", Description: "Compute", ProductID: "datum_cpu", ProductTaxCode: "txcd_10000000",
+			Quantity: decimal.NewFromInt(3), UnitAmount: decimal.RequireFromString("3.3333333333"),
+			Start: periodStart, End: periodEnd, DiscountAmount: decimal.RequireFromString("1.00"),
+		},
+		{
+			Key: "credit", Description: "Cross Connect (credit)", ProductID: "datum_xc", ProductTaxCode: "txcd_20030000",
+			Quantity: decimal.NewFromInt(1), UnitAmount: decimal.RequireFromString("-270.00"),
+			Start: periodStart, End: periodEnd,
+		},
+	}
+	if _, err := newInvoicesClient(t, f).EnsureDraftInvoice(context.Background(), "", d); err != nil {
+		t.Fatalf("EnsureDraftInvoice: %v", err)
+	}
+
+	coupons := f.find(http.MethodPost, "/v1/coupons")
+	if len(coupons) != 1 {
+		t.Fatalf("want the amount-off coupon created, got %d coupons", len(coupons))
+	}
+	for k, want := range map[string]string{"id": "datum-off-usd-100", "amount_off": "100", "currency": "usd"} {
+		if got := coupons[0].form.Get(k); got != want {
+			t.Errorf("coupon %s = %q, want %q", k, got, want)
+		}
+	}
+
+	items := f.find(http.MethodPost, "/v1/invoiceitems")
+	if len(items) != 2 {
+		t.Fatalf("want two items, got %d", len(items))
+	}
+	byKey := map[string]url.Values{}
+	for _, item := range items {
+		byKey[item.form.Get("metadata[datum_line_key]")] = item.form
+	}
+	usage, credit := byKey["usage"], byKey["credit"]
+	if usage.Get("discounts[0][coupon]") != "datum-off-usd-100" || usage.Get("price_data[product]") != "datum_cpu" {
+		t.Errorf("usage item = %v", usage)
+	}
+	// A credit can't be a Product's price: it's written without one, taxed
+	// by the Product's code, with the Product in its metadata.
+	for k, want := range map[string]string{
+		"unit_amount_decimal":     "-27000",
+		"tax_code":                "txcd_20030000",
+		"tax_behavior":            "exclusive",
+		"metadata[datum_product]": "datum_xc",
+		"price_data[product]":     "",
+		"discounts[0][coupon]":    "",
+	} {
+		if got := credit.Get(k); got != want {
+			t.Errorf("credit item %s = %q, want %q", k, got, want)
+		}
+	}
+}
