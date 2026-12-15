@@ -615,6 +615,10 @@ invoice's `milo_invoice` metadata, with `milo_billing_account`) and
 any other: the `Invoice`'s lines never change, so there's nothing to wait
 for once Stripe's amounts match.
 
+A separate invoice can have its own due date. The `Invoice`'s
+`daysUntilDue` goes on the `StripeInvoice`, in place of the net days of the
+account's payment terms.
+
 Each `Invoice` line becomes one `StripeInvoice` line, keyed `line-001` on:
 
 - its pricing, or the `StripeProviderConfig`'s `customChargePricing` for a

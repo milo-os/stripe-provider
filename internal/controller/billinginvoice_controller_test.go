@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -276,6 +277,23 @@ func TestBillingInvoiceWrittenToStripe(t *testing.T) {
 	reconcileBillingInvoice(t, cl, paid.Add(time.Minute))
 	if s := getBillingInvoice(t, cl).Status; s.Phase != billingv1alpha1.InvoicePhasePaid || s.AmountDue != "0" || s.PaidAt == nil || !s.PaidAt.Equal(&paid) {
 		t.Errorf("status = %+v, want Paid", s)
+	}
+}
+
+// A separate invoice's own due date goes to Stripe in place of the
+// account's payment terms.
+func TestBillingInvoiceDueDate(t *testing.T) {
+	inv := billingInvoice()
+	inv.Spec.DaysUntilDue = ptr.To[int32](45)
+	cl := billingInvoiceWorld(t, inv)
+	reconcileBillingInvoice(t, cl, time.Date(2027, time.January, 15, 6, 0, 0, 0, time.UTC))
+
+	var si stripev1alpha1.StripeInvoice
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: billingInvoiceNS, Name: "billing-acme-2027-01-15"}, &si); err != nil {
+		t.Fatal(err)
+	}
+	if ptr.Deref(si.Spec.DaysUntilDue, 0) != 45 {
+		t.Errorf("daysUntilDue = %v, want 45", si.Spec.DaysUntilDue)
 	}
 }
 
