@@ -86,8 +86,12 @@ func showStripeLine(l stripev1alpha1.StripeInvoiceLine) string {
 	return s
 }
 
+func linesToWrite(inv *billingv1alpha1.Invoice, customPricing string) ([]stripev1alpha1.StripeInvoiceLine, string, string) {
+	return stripeInvoiceLines(inv.Spec.Lines, inv.Spec.Period, customPricing)
+}
+
 func TestStripeInvoiceLines(t *testing.T) {
-	lines, reason, msg := stripeInvoiceLines(billingInvoice(), "custom-charge")
+	lines, reason, msg := linesToWrite(billingInvoice(), "custom-charge")
 	if reason != "" {
 		t.Fatalf("%s: %s", reason, msg)
 	}
@@ -119,12 +123,12 @@ func TestStripeInvoiceLines(t *testing.T) {
 
 func TestStripeInvoiceLinesCantBeWritten(t *testing.T) {
 	inv := billingInvoice()
-	if _, reason, _ := stripeInvoiceLines(inv, ""); reason != invoiceReasonLineWithoutPricing {
+	if _, reason, _ := linesToWrite(inv, ""); reason != invoiceReasonLineWithoutPricing {
 		t.Errorf("without custom charge pricing: reason %q, want %s", reason, invoiceReasonLineWithoutPricing)
 	}
 
 	inv.Spec.Lines = inv.Spec.Lines[3:4]
-	if _, reason, _ := stripeInvoiceLines(inv, "custom-charge"); reason != invoiceReasonNothingToBill {
+	if _, reason, _ := linesToWrite(inv, "custom-charge"); reason != invoiceReasonNothingToBill {
 		t.Errorf("only a zero line: reason %q, want %s", reason, invoiceReasonNothingToBill)
 	}
 
@@ -135,7 +139,7 @@ func TestStripeInvoiceLinesCantBeWritten(t *testing.T) {
 			Source: billingv1alpha1.InvoiceLineSourceStaff, Description: "Remote hands", Amount: "1.00",
 		})
 	}
-	if _, reason, _ := stripeInvoiceLines(inv, "custom-charge"); reason != invoiceReasonTooManyLines {
+	if _, reason, _ := linesToWrite(inv, "custom-charge"); reason != invoiceReasonTooManyLines {
 		t.Errorf("%d lines: reason %q, want %s", len(inv.Spec.Lines), reason, invoiceReasonTooManyLines)
 	}
 }
@@ -178,7 +182,7 @@ func billingInvoiceWorld(t *testing.T, objs ...client.Object) client.Client {
 	}
 	return fake.NewClientBuilder().WithScheme(scheme).
 		WithObjects(append(objs, cfg)...).
-		WithStatusSubresource(&billingv1alpha1.Invoice{}, &stripev1alpha1.StripeInvoice{}).
+		WithStatusSubresource(&billingv1alpha1.Invoice{}, &billingv1alpha1.InvoiceDraft{}, &stripev1alpha1.StripeInvoice{}).
 		Build()
 }
 

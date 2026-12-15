@@ -104,7 +104,7 @@ func (r *BillingInvoiceReconciler) createStripeInvoice(ctx context.Context, inv 
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	lines, reason, msg := stripeInvoiceLines(inv, custom)
+	lines, reason, msg := stripeInvoiceLines(inv.Spec.Lines, inv.Spec.Period, custom)
 	if reason != "" {
 		return ctrl.Result{}, r.setNotReady(ctx, inv, reason, msg)
 	}
@@ -232,7 +232,7 @@ func projectBillingInvoice(inv *billingv1alpha1.Invoice, si *stripev1alpha1.Stri
 }
 
 // stripeInvoiceLines builds the StripeInvoice lines for a billing
-// Invoice's, or says why it can't be written: a line with no pricing and
+// Invoice's, or an InvoiceDraft's to preview it, or says why it can't be written: a line with no pricing and
 // no custom charge pricing to put it under, more lines than Stripe takes,
 // or nothing to bill.
 //
@@ -245,9 +245,9 @@ func projectBillingInvoice(inv *billingv1alpha1.Invoice, si *stripev1alpha1.Stri
 //     one at the amount.
 //   - A line's period is its billed period, with its end included; a line
 //     without one, the invoice's period.
-func stripeInvoiceLines(inv *billingv1alpha1.Invoice, customPricing string) ([]stripev1alpha1.StripeInvoiceLine, string, string) {
+func stripeInvoiceLines(lines []billingv1alpha1.InvoiceLine, period billingv1alpha1.InvoicePeriod, customPricing string) ([]stripev1alpha1.StripeInvoiceLine, string, string) {
 	var out []stripev1alpha1.StripeInvoiceLine
-	for i, l := range inv.Spec.Lines {
+	for i, l := range lines {
 		amount, err := decimal.NewFromString(l.Amount)
 		if err != nil {
 			return nil, invoiceReasonWriting, fmt.Sprintf("line %d has amount %q", i+1, l.Amount)
@@ -283,13 +283,13 @@ func stripeInvoiceLines(inv *billingv1alpha1.Invoice, customPricing string) ([]s
 		}
 		q, unit := lineQuantityAndUnit(quantity, l.UnitAmount, amount)
 		line := stripev1alpha1.StripeInvoiceLine{
-			Key:               fmt.Sprintf("line-%03d", i+1),
+			Key:               billingLineKey(i),
 			Description:       l.Description,
 			ServicePricingRef: stripev1alpha1.ServicePricingRef{Namespace: billingv1alpha1.DefaultServicePricingNamespace, Name: pricing},
 			Quantity:          q,
 			UnitAmount:        unit,
 			Amount:            amount.StringFixed(2),
-			Period:            linePeriod(l.Period, inv.Spec.Period),
+			Period:            linePeriod(l.Period, period),
 			Metadata:          map[string]string{"service_pricing": pricing, "line_source": string(l.Source)},
 		}
 		if l.TaxCode != "" {
@@ -313,6 +313,10 @@ func stripeInvoiceLines(inv *billingv1alpha1.Invoice, customPricing string) ([]s
 	}
 	return out, "", ""
 }
+
+// billingLineKey is the StripeInvoice line key of a billing invoice's line,
+// by its place on the invoice.
+func billingLineKey(i int) string { return fmt.Sprintf("line-%03d", i+1) }
 
 // lineQuantityAndUnit is the quantity and unit price a line is written
 // with: its own when they come to its amount, else its quantity at the
@@ -361,12 +365,16 @@ func billingStripeInvoiceName(invoice string) string {
 // customChargePricing is the StripeProviderConfig's custom charge pricing,
 // "" when it has none.
 func (r *BillingInvoiceReconciler) customChargePricing(ctx context.Context) (string, error) {
+	return customChargePricing(ctx, r.Client, r.ProviderConfigName)
+}
+
+func customChargePricing(ctx context.Context, c client.Client, configName string) (string, error) {
 	var cfg stripev1alpha1.StripeProviderConfig
-	if err := r.Client.Get(ctx, types.NamespacedName{Name: r.ProviderConfigName}, &cfg); err != nil {
+	if err := c.Get(ctx, types.NamespacedName{Name: configName}, &cfg); err != nil {
 		if apierrors.IsNotFound(err) {
 			return "", nil
 		}
-		return "", fmt.Errorf("getting StripeProviderConfig %s: %w", r.ProviderConfigName, err)
+		return "", fmt.Errorf("getting StripeProviderConfig %s: %w", configName, err)
 	}
 	return cfg.Spec.CustomChargePricing, nil
 }
