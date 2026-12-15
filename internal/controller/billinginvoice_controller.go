@@ -118,6 +118,7 @@ func (r *BillingInvoiceReconciler) createStripeInvoice(ctx context.Context, inv 
 			Purpose:           stripev1alpha1.StripeInvoicePurposeInvoice,
 			Currency:          "USD",
 			Lines:             lines,
+			DaysUntilDue:      inv.Spec.DaysUntilDue,
 			Source: &stripev1alpha1.StripeInvoiceSource{
 				System:    stripev1alpha1.StripeInvoiceSourceBilling,
 				InvoiceID: inv.Name,
