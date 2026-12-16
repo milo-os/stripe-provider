@@ -35,13 +35,18 @@ const MetadataMiloInvoice = "milo_invoice"
 // invoicePayload is the subset of the Invoice JSON an invoice.sent event
 // needs.
 type invoicePayload struct {
-	ID       string            `json:"id"`
-	Number   string            `json:"number"`
-	Customer json.RawMessage   `json:"customer"`
-	Currency string            `json:"currency"`
-	Total    int64             `json:"total"`
-	DueDate  *int64            `json:"due_date"`
-	Metadata map[string]string `json:"metadata"`
+	ID       string          `json:"id"`
+	Number   string          `json:"number"`
+	Customer json.RawMessage `json:"customer"`
+	Currency string          `json:"currency"`
+	Total    int64           `json:"total"`
+	// AmountDue is what's to pay: the total less what came off the
+	// customer's balance. StartingBalance is that balance before it did,
+	// negative when the customer was in credit.
+	AmountDue       int64             `json:"amount_due"`
+	StartingBalance int64             `json:"starting_balance"`
+	DueDate         *int64            `json:"due_date"`
+	Metadata        map[string]string `json:"metadata"`
 }
 
 // customerID returns the invoice's customer id, which Stripe sends as a
@@ -214,6 +219,10 @@ func invoiceSentEventDetail(inv *invoicePayload) map[string]string {
 	if inv.Currency != "" {
 		set(billingv1alpha1.EventAnnotationCurrency, strings.ToUpper(inv.Currency))
 		set(billingv1alpha1.EventAnnotationAmount, formatMinorUnits(inv.Total, inv.Currency))
+		if credit := min(inv.Total-inv.AmountDue, -inv.StartingBalance); credit > 0 {
+			set(billingv1alpha1.EventAnnotationCredit, formatMinorUnits(credit, inv.Currency))
+			set(billingv1alpha1.EventAnnotationAmountDue, formatMinorUnits(inv.AmountDue, inv.Currency))
+		}
 	}
 	if inv.DueDate != nil && *inv.DueDate > 0 {
 		set(billingv1alpha1.EventAnnotationDueDate, billingv1alpha1.EventTime(time.Unix(*inv.DueDate, 0)))

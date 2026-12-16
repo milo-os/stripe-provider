@@ -659,6 +659,7 @@ as openmeter-provider does for the invoices it projects: `InvoiceIssued`,
 `InvoiceVoided`, `InvoiceMarkedUncollectible` and `InvoiceDueDateChanged`,
 recorded on the `Invoice`. The reasons and their detail are billing's (see
 its [Billing Activity](https://github.com/milo-os/billing/blob/main/docs/enhancements/billing-activity.md)).
+An entry for an invoice that used credit has how much, and what's left to pay.
 Each change of status is recorded once its write succeeds. A failed attempt
 to charge the invoice doesn't change its status, so the number of attempts
 covered is kept in the `StripeInvoice`'s

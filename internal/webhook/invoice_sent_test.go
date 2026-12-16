@@ -109,6 +109,29 @@ func TestInvoiceSent_RecordsOnTheBillingAccount(t *testing.T) {
 	}
 }
 
+func TestInvoiceSentEventDetail_Credit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		total, due, balance int64
+		credit, amountDue   string
+	}{
+		"none":                          {total: 10000, due: 10000},
+		"some of it":                    {total: 10000, due: 6000, balance: -4000, credit: "40.00", amountDue: "60.00"},
+		"all of it, with some to spare": {total: 10000, due: 0, balance: -15000, credit: "100.00", amountDue: "0.00"},
+		"an earlier amount owed":        {total: 10000, due: 10030, balance: 30},
+		"too little to charge":          {total: 30, due: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			detail := invoiceSentEventDetail(&invoicePayload{Currency: "usd", Total: tc.total, AmountDue: tc.due, StartingBalance: tc.balance})
+			if got := detail[billingv1alpha1.EventAnnotationCredit]; got != tc.credit {
+				t.Errorf("credit = %q, want %q", got, tc.credit)
+			}
+			if got := detail[billingv1alpha1.EventAnnotationAmountDue]; got != tc.amountDue {
+				t.Errorf("amount due = %q, want %q", got, tc.amountDue)
+			}
+		})
+	}
+}
+
 func mapValues(m map[string]string) []string {
 	out := make([]string, 0, len(m))
 	for _, v := range m {
