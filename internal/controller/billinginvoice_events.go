@@ -94,20 +94,32 @@ func invoiceStatusEvents(inv *billingv1alpha1.Invoice, before billingv1alpha1.In
 		if after.DueDate != nil {
 			due = billingv1alpha1.EventTime(after.DueDate.Time)
 		}
+		credit, amountDue := creditUsedBy(inv), ""
+		if credit != "" {
+			amountDue = after.AmountDue
+		}
 		add(corev1.EventTypeNormal, billingv1alpha1.EventReasonInvoiceIssued, "Invoice issued.",
 			billingv1alpha1.EventAnnotationAmount, after.Total,
+			billingv1alpha1.EventAnnotationCredit, credit,
+			billingv1alpha1.EventAnnotationAmountDue, amountDue,
 			billingv1alpha1.EventAnnotationDueDate, due)
 	}
 
 	if after.Phase != before.Phase {
 		switch after.Phase {
 		case billingv1alpha1.InvoicePhasePaid:
-			amount := after.AmountPaid
+			amount, credit := after.AmountPaid, ""
 			if !positive(amount) {
+				// Nothing was paid: the account's credit covered it, or it
+				// was settled outside Stripe.
 				amount = after.Total
+				if credit = creditUsedBy(inv); credit != "" {
+					amount = credit
+				}
 			}
 			add(corev1.EventTypeNormal, billingv1alpha1.EventReasonInvoicePaymentSucceeded, "Invoice paid.",
-				billingv1alpha1.EventAnnotationAmount, amount)
+				billingv1alpha1.EventAnnotationAmount, amount,
+				billingv1alpha1.EventAnnotationCredit, credit)
 		case billingv1alpha1.InvoicePhasePastDue:
 			// It can fall due again, if its due date is moved.
 			message := "Invoice is past due."
@@ -124,7 +136,12 @@ func invoiceStatusEvents(inv *billingv1alpha1.Invoice, before billingv1alpha1.In
 				add(corev1.EventTypeWarning, billingv1alpha1.EventReasonInvoiceMarkedUncollectible, "Invoice marked uncollectible.",
 					billingv1alpha1.EventAnnotationAmountDue, after.AmountDue)
 			default:
-				add(corev1.EventTypeNormal, billingv1alpha1.EventReasonInvoiceVoided, "Invoice voided.")
+				credit := ""
+				if positive(before.CreditsApplied) {
+					credit = before.CreditsApplied
+				}
+				add(corev1.EventTypeNormal, billingv1alpha1.EventReasonInvoiceVoided, "Invoice voided.",
+					billingv1alpha1.EventAnnotationCredit, credit)
 			}
 		}
 	}
@@ -228,6 +245,24 @@ func paymentAttemptEvent(inv *billingv1alpha1.Invoice, si *stripev1alpha1.Stripe
 			billingv1alpha1.EventAnnotationDeclineReason, reason,
 			billingv1alpha1.EventAnnotationNextAttempt, next),
 	}, true
+}
+
+// creditUsedBy is how much of the account's credit came off an issued
+// invoice, "" for none. The invoice is issued moments before that's settled,
+// so until then it's what was neither paid nor is still due.
+func creditUsedBy(inv *billingv1alpha1.Invoice) string {
+	if len(inv.Spec.Credits) == 0 {
+		return ""
+	}
+	s := inv.Status
+	used := amountOf(s.CreditsApplied)
+	if s.CreditsApplied == "" {
+		used = amountOf(s.Total).Sub(amountOf(s.AmountPaid)).Sub(amountOf(s.AmountDue))
+	}
+	if !used.IsPositive() {
+		return ""
+	}
+	return used.StringFixed(2)
 }
 
 // awaitingPayment reports whether an invoice has been issued and is still

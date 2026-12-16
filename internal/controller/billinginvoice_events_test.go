@@ -84,10 +84,13 @@ type invoiceOnTimeline struct {
 	now      time.Time
 }
 
-func newInvoiceOnTimeline(t *testing.T) *invoiceOnTimeline {
+// newInvoiceOnTimeline starts one that may use credit.
+func newInvoiceOnTimeline(t *testing.T, credit ...billingv1alpha1.InvoiceCredit) *invoiceOnTimeline {
 	t.Helper()
+	inv := billingInvoice()
+	inv.Spec.Credits = credit
 	w := &invoiceOnTimeline{
-		t: t, cl: billingInvoiceWorld(t, billingInvoice()), timeline: &timeline{t: t},
+		t: t, cl: billingInvoiceWorld(t, inv), timeline: &timeline{t: t},
 		now: time.Date(2027, time.January, 15, 6, 0, 0, 0, time.UTC),
 	}
 	w.reconcile()
@@ -228,6 +231,50 @@ func TestBillingInvoiceActivity_VoidedOrWrittenOff(t *testing.T) {
 	w.open(time.Time{})
 	w.stripe(func(s *stripev1alpha1.StripeInvoiceStatus) { s.State = stripev1alpha1.StripeInvoiceStateUncollectible })
 	w.expect("InvoiceIssued amount=1909.00", "InvoiceMarkedUncollectible amount-due=1909.00")
+}
+
+func TestBillingInvoiceActivity_Credit(t *testing.T) {
+	settled := func(applied string) func(*stripev1alpha1.StripeInvoiceStatus) {
+		return func(s *stripev1alpha1.StripeInvoiceStatus) { s.CreditsApplied = applied }
+	}
+	open := func(w *invoiceOnTimeline, remaining, applied string) {
+		w.stripe(func(s *stripev1alpha1.StripeInvoiceStatus) {
+			s.State, s.InvoiceID, s.Number = stripev1alpha1.StripeInvoiceStateOpen, "in_123", "1042-0003"
+			s.Total, s.AmountPaid, s.AmountRemaining, s.CreditsApplied = "1909.00", "0.00", remaining, applied
+		})
+	}
+	grant := billingv1alpha1.InvoiceCredit{Grant: "outage", Amount: "40.00"}
+
+	// Issued before what it used is settled, then paid, or voided.
+	w := newInvoiceOnTimeline(t, grant)
+	open(w, "1869.00", "")
+	w.expect("InvoiceIssued amount=1909.00 amount-due=1869.00 credit=40.00")
+	w.stripe(settled("40.00"))
+	w.expect()
+	w.stripe(func(s *stripev1alpha1.StripeInvoiceStatus) {
+		s.State, s.AmountPaid, s.AmountRemaining = stripev1alpha1.StripeInvoiceStatePaid, "1869.00", "0.00"
+	})
+	w.expect("InvoicePaymentSucceeded amount=1869.00")
+
+	w = newInvoiceOnTimeline(t, grant)
+	open(w, "1869.00", "40.00")
+	w.expect("InvoiceIssued amount=1909.00 amount-due=1869.00 credit=40.00")
+	w.stripe(func(s *stripev1alpha1.StripeInvoiceStatus) { s.State = stripev1alpha1.StripeInvoiceStateVoid })
+	w.stripe(settled("0.00"))
+	w.expect("InvoiceVoided credit=40.00")
+
+	// It covers the whole invoice, which Stripe marks paid straight away.
+	w = newInvoiceOnTimeline(t, billingv1alpha1.InvoiceCredit{Grant: "outage", Amount: "5000.00"})
+	w.stripe(func(s *stripev1alpha1.StripeInvoiceStatus) {
+		s.State, s.InvoiceID, s.Number = stripev1alpha1.StripeInvoiceStatePaid, "in_123", "1042-0003"
+		s.Total, s.AmountPaid, s.AmountRemaining = "1909.00", "0.00", "0.00"
+	})
+	w.expect("InvoiceIssued amount=1909.00 amount-due=0 credit=1909.00", "InvoicePaymentSucceeded amount=1909.00 credit=1909.00")
+
+	// It used none of what it could.
+	w = newInvoiceOnTimeline(t, grant)
+	open(w, "1909.00", "0.00")
+	w.expect("InvoiceIssued amount=1909.00")
 }
 
 // A reconcile from an older copy of the invoice, or of its StripeInvoice,
