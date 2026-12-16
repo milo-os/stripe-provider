@@ -586,6 +586,10 @@ func (in *StripeInvoiceStatus) DeepCopyInto(out *StripeInvoiceStatus) {
 		in, out := &in.PaidAt, &out.PaidAt
 		*out = (*in).DeepCopy()
 	}
+	if in.NextPaymentAttempt != nil {
+		in, out := &in.NextPaymentAttempt, &out.NextPaymentAttempt
+		*out = (*in).DeepCopy()
+	}
 	if in.VoidedAt != nil {
 		in, out := &in.VoidedAt, &out.VoidedAt
 		*out = (*in).DeepCopy()

@@ -35,6 +35,9 @@ type PaymentResult struct {
 	Method *PaymentMethodResult
 	// FailureReason is why a Failed payment failed.
 	FailureReason billingv1alpha1.DeclineReason
+	// ActionRequired is true for a Pending card payment the card holder has
+	// to authenticate.
+	ActionRequired bool
 	// Reference is what the payer quoted with a bank transfer, or what was
 	// given when a payment made outside Stripe was recorded.
 	Reference string
@@ -341,6 +344,10 @@ func paymentResult(p *stripego.InvoicePayment) (PaymentResult, bool) {
 		}
 	default:
 		if !lastAttemptFailed(intent) {
+			// A bank transfer still to come requires action too, but there's
+			// nothing for a card holder to confirm.
+			res.ActionRequired = intent != nil && intent.Status == stripego.PaymentIntentStatusRequiresAction &&
+				res.Method != nil && res.Method.Type == stripev1alpha1.StripeInvoicePaymentMethodCard
 			return res, underWay(p.Payment, intent, charge)
 		}
 		res.Status = stripev1alpha1.StripeInvoicePaymentStatusFailed

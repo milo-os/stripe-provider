@@ -355,6 +355,18 @@ type StripeInvoiceStatus struct {
 	// +kubebuilder:validation:Optional
 	AmountRemaining string `json:"amountRemaining,omitempty"`
 
+	// PaymentAttempts is how many times Stripe has tried to charge the
+	// invoice.
+	//
+	// +kubebuilder:validation:Optional
+	PaymentAttempts int64 `json:"paymentAttempts,omitempty"`
+
+	// NextPaymentAttempt is when Stripe tries to charge the invoice again,
+	// unset when it won't.
+	//
+	// +kubebuilder:validation:Optional
+	NextPaymentAttempt *metav1.Time `json:"nextPaymentAttempt,omitempty"`
+
 	// VoidedAt is when Stripe voided the invoice.
 	//
 	// +kubebuilder:validation:Optional
@@ -586,6 +598,12 @@ type StripeInvoicePayment struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:Enum=Declined;InsufficientFunds;ExpiredCard;AuthenticationRequired;ProcessingError
 	FailureReason string `json:"failureReason,omitempty"`
+
+	// ActionRequired is true while a Pending card payment waits for the
+	// card holder to authenticate it.
+	//
+	// +kubebuilder:validation:Optional
+	ActionRequired bool `json:"actionRequired,omitempty"`
 
 	// Reference is what the payer quoted with the payment, to match it to
 	// a bank statement: the reference on the bank transfer that funded a

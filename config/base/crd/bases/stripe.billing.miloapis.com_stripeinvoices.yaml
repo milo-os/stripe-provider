@@ -572,6 +572,12 @@ spec:
                   uncollectible.
                 format: date-time
                 type: string
+              nextPaymentAttempt:
+                description: |-
+                  NextPaymentAttempt is when Stripe tries to charge the invoice again,
+                  unset when it won't.
+                format: date-time
+                type: string
               number:
                 description: |-
                   Number is the number Stripe gives an Invoice when it's finalized,
@@ -587,6 +593,12 @@ spec:
                 description: PaidAt is when the invoice was paid.
                 format: date-time
                 type: string
+              paymentAttempts:
+                description: |-
+                  PaymentAttempts is how many times Stripe has tried to charge the
+                  invoice.
+                format: int64
+                type: integer
               payments:
                 description: |-
                   Payments are the invoice's payments in Stripe, oldest first: one per
@@ -599,6 +611,11 @@ spec:
                 items:
                   description: StripeInvoicePayment is one Stripe invoice payment.
                   properties:
+                    actionRequired:
+                      description: |-
+                        ActionRequired is true while a Pending card payment waits for the
+                        card holder to authenticate it.
+                      type: boolean
                     amount:
                       description: |-
                         Amount is what was paid, for a Succeeded payment, and otherwise what

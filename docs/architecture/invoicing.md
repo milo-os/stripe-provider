@@ -207,6 +207,8 @@ status:
   markedUncollectibleAt: null
   amountPaid: "0.00"
   amountRemaining: "0.00"
+  paymentAttempts: 1          # how many times Stripe has tried to charge it
+  nextPaymentAttempt: null    # when it tries again
   payments:                   # one per Stripe invoice payment, oldest first
     - id: inpay_...
       status: Succeeded       # Succeeded | Failed | Pending | Canceled
@@ -217,6 +219,7 @@ status:
         brand: visa
         last4: "4242"
         stripePaymentMethodId: pm_...
+      actionRequired: false   # a Pending card payment to be authenticated
       reference: ""           # a bank transfer's or an out-of-band payment's
   creditNotes:                # credit notes against the invoice, oldest first
     - id: cn_...
@@ -551,8 +554,9 @@ Reconciles `StripeInvoice`s with `purpose: Invoice`. On each pass:
    payment method or sends the invoice, by its collection method.
 7. **Read its state** from Stripe on every pass, and every six hours until
    it's paid or void with no refund or dispute undecided: state, number, amounts, taxes, due, paid, voided and
-   uncollectible dates, its payments, and `PaymentFailed` while Stripe's
-   attempts to charge it are failing. A draft someone deleted in Stripe
+   uncollectible dates, its payments, how many times Stripe has tried to
+   charge it and when it tries next, and `PaymentFailed` while those
+   attempts are failing. A draft someone deleted in Stripe
    becomes `state: Deleted` and isn't written again.
 
    Reading a draft is one Stripe call, the invoice with its tax rates
@@ -643,6 +647,18 @@ invoice also shows, with its unpaid balance still due), total, amounts paid
 and due, due date, paid date, number and hosted invoice link. `Ready` is
 True once it's in Stripe, and otherwise carries the `StripeInvoice`'s
 reason, such as `WaitingForProduct`.
+
+What happens to these invoices goes on the organization's activity timeline,
+as openmeter-provider does for the invoices it projects: `InvoiceIssued`,
+`InvoicePaymentSucceeded`, `InvoicePaymentFailed`,
+`InvoicePaymentActionRequired`, `InvoicePartiallyPaid`, `InvoicePastDue`,
+`InvoiceVoided`, `InvoiceMarkedUncollectible` and `InvoiceDueDateChanged`,
+recorded on the `Invoice`. The reasons and their detail are billing's (see
+its [Billing Activity](https://github.com/milo-os/billing/blob/main/docs/enhancements/billing-activity.md)).
+Each change of status is recorded once its write succeeds. A failed attempt
+to charge the invoice doesn't change its status, so the number of attempts
+covered is kept in the `StripeInvoice`'s
+`stripe.billing.miloapis.com/payment-attempts-reported` annotation.
 
 openmeter-provider doesn't project these Stripe invoices as invoices made
 in Stripe: it skips the Stripe invoice of every `StripeInvoice` whose source
