@@ -340,3 +340,64 @@ func TestBillingStripeInvoiceName(t *testing.T) {
 		t.Errorf("long name = %s (%d)", got, len(got))
 	}
 }
+
+// The credits an Invoice may use go to Stripe limited to the lines of their
+// services, and what it used comes back once that's settled.
+func TestBillingInvoiceCredits(t *testing.T) {
+	inv := billingInvoice()
+	inv.Spec.Credits = []billingv1alpha1.InvoiceCredit{
+		{Grant: "compute", Amount: "20.00", Services: []string{"cpu", "gpu"}},
+		{Grant: "unused-service", Amount: "20.00", Services: []string{"storage"}}, // its line bills nothing
+		{Grant: "goodwill", Amount: "100.00"},
+	}
+	cl := billingInvoiceWorld(t, inv)
+	now := time.Date(2027, time.January, 15, 6, 0, 0, 0, time.UTC)
+	reconcileBillingInvoice(t, cl, now)
+	var si stripev1alpha1.StripeInvoice
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: billingInvoiceNS, Name: "billing-acme-2027-01-15"}, &si); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(si.Spec.Credits); got != "[{compute 20.00 [line-002]} {goodwill 100.00 []}]" {
+		t.Errorf("credits = %s", got)
+	}
+
+	// While it's being finalized, what it plans to use isn't reported.
+	si.Status.State, si.Status.Total = stripev1alpha1.StripeInvoiceStateOpen, "1909.00"
+	si.Status.Credits = []stripev1alpha1.StripeInvoiceCreditUsed{{Name: "compute", Amount: "9.50"}, {Name: "goodwill", Amount: "100.00"}}
+	if err := cl.Status().Update(context.Background(), &si); err != nil {
+		t.Fatal(err)
+	}
+	reconcileBillingInvoice(t, cl, now)
+	if s := getBillingInvoice(t, cl).Status; s.CreditsApplied != "" || len(s.Credits) != 0 {
+		t.Errorf("reported %q %v before it settled", s.CreditsApplied, s.Credits)
+	}
+
+	si.Status.CreditsApplied, si.Status.AmountRemaining = "109.50", "1799.50"
+	if err := cl.Status().Update(context.Background(), &si); err != nil {
+		t.Fatal(err)
+	}
+	reconcileBillingInvoice(t, cl, now)
+	if s := getBillingInvoice(t, cl).Status; s.CreditsApplied != "109.50" || fmt.Sprint(s.Credits) != "[{compute 9.50} {goodwill 100.00}]" ||
+		s.Total != "1909.00" || s.AmountDue != "1799.50" {
+		t.Errorf("status = %+v", s)
+	}
+}
+
+// Billing sends the account's next invoice once this one has settled, so
+// one that uses no credit, or will never be issued, says so.
+func TestBillingInvoiceSettlesWithoutCredit(t *testing.T) {
+	none := billingInvoice()
+	none.Spec.Credits = []billingv1alpha1.InvoiceCredit{{Grant: "unused-service", Amount: "20.00", Services: []string{"dns"}}}
+	nothing := billingInvoice()
+	nothing.Spec.Credits = []billingv1alpha1.InvoiceCredit{{Grant: "goodwill", Amount: "20.00"}}
+	nothing.Spec.Lines = nothing.Spec.Lines[3:4]
+	for name, inv := range map[string]*billingv1alpha1.Invoice{"none of its services": none, "nothing to bill": nothing} {
+		cl := billingInvoiceWorld(t, inv)
+		for range 2 {
+			reconcileBillingInvoice(t, cl, time.Now())
+		}
+		if got := getBillingInvoice(t, cl).Status.CreditsApplied; got != "0.00" {
+			t.Errorf("%s: creditsApplied = %q, want 0.00", name, got)
+		}
+	}
+}

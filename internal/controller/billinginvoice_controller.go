@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -25,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
+	"go.miloapis.com/billing/pkg/credits"
 	stripev1alpha1 "go.miloapis.com/stripe-provider/api/v1alpha1"
 )
 
@@ -114,6 +116,10 @@ func (r *BillingInvoiceReconciler) createStripeInvoice(ctx context.Context, inv 
 	}
 	lines, reason, msg := stripeInvoiceLines(inv.Spec.Lines, inv.Spec.Period, custom)
 	if reason != "" {
+		if reason == invoiceReasonNothingToBill || reason == invoiceReasonTooManyLines {
+			// It will never be issued, so it uses no credit.
+			return ctrl.Result{}, r.setNeverIssued(ctx, inv, reason, msg)
+		}
 		return ctrl.Result{}, r.setNotReady(ctx, inv, reason, msg)
 	}
 	si := &stripev1alpha1.StripeInvoice{
@@ -127,6 +133,7 @@ func (r *BillingInvoiceReconciler) createStripeInvoice(ctx context.Context, inv 
 			Currency:          "USD",
 			Lines:             lines,
 			DaysUntilDue:      inv.Spec.DaysUntilDue,
+			Credits:           stripeInvoiceCredits(inv, lines),
 			Source: &stripev1alpha1.StripeInvoiceSource{
 				System:    stripev1alpha1.StripeInvoiceSourceBilling,
 				InvoiceID: inv.Name,
@@ -187,6 +194,9 @@ func projectBillingInvoice(inv *billingv1alpha1.Invoice, si *stripev1alpha1.Stri
 	}
 	s.DueDate = si.Status.DueDate
 	s.PaidAt = nil
+	if len(inv.Spec.Credits) > 0 {
+		projectCredits(s, si)
+	}
 
 	var result ctrl.Result
 	switch si.Status.State {
@@ -392,6 +402,59 @@ func customChargePricing(ctx context.Context, c client.Client, configName string
 		return "", fmt.Errorf("getting StripeProviderConfig %s: %w", configName, err)
 	}
 	return cfg.Spec.CustomChargePricing, nil
+}
+
+// projectCredits copies what the invoice used of its credits, once that's
+// settled: billing sends the account's next invoice then.
+func projectCredits(s *billingv1alpha1.InvoiceStatus, si *stripev1alpha1.StripeInvoice) {
+	s.CreditsApplied, s.Credits = si.Status.CreditsApplied, nil
+	switch {
+	case len(si.Spec.Credits) == 0:
+		// None of them pays for anything on it.
+		s.CreditsApplied = credits.Format(0)
+	case s.CreditsApplied == "":
+		return
+	}
+	for _, c := range si.Status.Credits {
+		s.Credits = append(s.Credits, billingv1alpha1.AppliedCredit{Grant: c.Name, Amount: c.Amount})
+	}
+}
+
+// stripeInvoiceCredits is the credits a billing Invoice may use, for the
+// StripeInvoice lines that write it. One limited to some services is limited
+// to their lines, and left out when there are none.
+func stripeInvoiceCredits(inv *billingv1alpha1.Invoice, lines []stripev1alpha1.StripeInvoiceLine) []stripev1alpha1.StripeInvoiceCredit {
+	written := map[string]bool{}
+	for _, l := range lines {
+		written[l.Key] = true
+	}
+	var out []stripev1alpha1.StripeInvoiceCredit
+	for _, c := range inv.Spec.Credits {
+		credit := stripev1alpha1.StripeInvoiceCredit{Name: c.Grant, Amount: c.Amount}
+		for i, l := range inv.Spec.Lines {
+			if key := billingLineKey(i); written[key] && slices.Contains(c.Services, l.ServiceKey) {
+				credit.LineKeys = append(credit.LineKeys, key)
+			}
+		}
+		if len(c.Services) > 0 && len(credit.LineKeys) == 0 {
+			continue
+		}
+		out = append(out, credit)
+	}
+	return out
+}
+
+// setNeverIssued says why an invoice can't be written to Stripe, ever, and
+// that it uses none of its credits.
+func (r *BillingInvoiceReconciler) setNeverIssued(ctx context.Context, inv *billingv1alpha1.Invoice, reason, msg string) error {
+	if len(inv.Spec.Credits) > 0 && inv.Status.CreditsApplied == "" {
+		base := inv.DeepCopy()
+		inv.Status.CreditsApplied = credits.Format(0)
+		if err := r.Client.Status().Patch(ctx, inv, client.MergeFrom(base)); err != nil {
+			return fmt.Errorf("updating Invoice %s status: %w", inv.Name, err)
+		}
+	}
+	return r.setNotReady(ctx, inv, reason, msg)
 }
 
 func (r *BillingInvoiceReconciler) setNotReady(ctx context.Context, inv *billingv1alpha1.Invoice, reason, msg string) error {

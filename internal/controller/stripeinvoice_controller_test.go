@@ -3,6 +3,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -48,6 +49,81 @@ type fakeInvoicer struct {
 	taken      map[string]bool
 	prefixSets []string
 	prefixErr  error
+
+	// balance is the customer's balance, and given what it was given for
+	// each StripeInvoice. recalculated is how much tax changes by when a
+	// draft is worked out again, and beforeFinalize runs as one is
+	// finalized.
+	balance        int64
+	given          map[string]int64
+	recalculated   int64
+	beforeFinalize func()
+	creditErr      error
+	finalizeErr    error
+}
+
+func (f *fakeInvoicer) RecalculateInvoice(_ context.Context, _ string) (*stripeinternal.InvoiceResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stored == nil {
+		return nil, errors.Join(stripeinternal.ErrInvoiceMissing)
+	}
+	if f.recalculated != 0 && f.stored.Status == "draft" {
+		f.result = read(f.result)
+		f.result.Lines[0].Tax += f.recalculated
+		f.result.Tax += f.recalculated
+		f.result.Total += f.recalculated
+		f.result.AmountDue += f.recalculated
+		f.recalculated = 0
+		stored := read(f.result)
+		stored.ID, stored.Status = f.stored.ID, f.stored.Status
+		f.stored = &stored
+	}
+	res := read(*f.stored)
+	if res.Status == "draft" {
+		res.StartingBalance = f.balance
+	}
+	return &res, nil
+}
+
+func (f *fakeInvoicer) InvoiceCreditGiven(_ context.Context, credit stripeinternal.InvoiceCredit) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.given[credit.For], f.creditErr
+}
+
+func (f *fakeInvoicer) SetInvoiceCredit(_ context.Context, credit stripeinternal.InvoiceCredit, amount int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.creditErr != nil {
+		return f.creditErr
+	}
+	if f.given == nil {
+		f.given = map[string]int64{}
+	}
+	f.balance -= amount - f.given[credit.For]
+	f.given[credit.For] = amount
+	return nil
+}
+
+// applyBalance takes the customer's balance off an invoice as Stripe does
+// when it's finalized.
+func (f *fakeInvoicer) applyBalance(res *stripeinternal.InvoiceResult) {
+	res.StartingBalance = f.balance
+	res.AmountDue = max(res.Total+f.balance, 0)
+	f.balance = min(res.Total+f.balance, 0)
+	res.EndingBalance = f.balance
+	if res.AmountDue == 0 {
+		res.Status = "paid"
+	}
+}
+
+// void voids the invoice, which gives back the balance it used.
+func (f *fakeInvoicer) void() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.balance -= f.stored.EndingBalance - f.stored.StartingBalance
+	f.stored.Status = "void"
 }
 
 // written is res as the client returns an invoice it just wrote or
@@ -109,11 +185,17 @@ func (f *fakeInvoicer) FinalizeInvoice(_ context.Context, id string) (*stripeint
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.finalized = append(f.finalized, id)
-	if f.err != nil {
-		return nil, f.err
+	if err := cmp.Or(f.err, f.finalizeErr); err != nil {
+		return nil, err
+	}
+	if f.beforeFinalize != nil {
+		f.beforeFinalize()
 	}
 	res := read(f.result)
 	res.ID, res.Status, res.Number = id, "open", "DATUM-0042"
+	if f.balance != 0 {
+		f.applyBalance(&res)
+	}
 	res.HostedInvoiceURL = "https://invoice.stripe.com/i/" + id
 	res.FinalizedAt = time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	// As Stripe does, a sent invoice is due its draft's days after it's
@@ -853,6 +935,170 @@ var _ = Describe("StripeInvoice", func() {
 					Method: &stripev1alpha1.StripeInvoicePaymentMethod{Type: stripev1alpha1.StripeInvoicePaymentMethodOutOfBand},
 				},
 			}), "the failure is gone from the payment that then succeeded")
+		})
+
+		// credited is an invoice for $445.50 that may use credits, each
+		// "name amount", finalized in Stripe. Its account and pricing are
+		// named after it.
+		credited := func(name string, may ...string) *stripev1alpha1.StripeInvoice {
+			readyCustomer(name)
+			readyProduct("rack-" + name)
+			inv := realInvoice(name, name, "rack-"+name)
+			inv.Spec.Finalize = true
+			for _, c := range may {
+				grant, amount, _ := strings.Cut(c, " ")
+				inv.Spec.Credits = append(inv.Spec.Credits, stripev1alpha1.StripeInvoiceCredit{Name: grant, Amount: amount})
+			}
+			Expect(k8sClient.Create(ctx, inv)).To(Succeed())
+			return inv
+		}
+		// credit is what an invoice used: its total, then each credit's part.
+		credit := func(inv *stripev1alpha1.StripeInvoice) string {
+			s := get(inv).Status
+			out := s.CreditsApplied
+			for _, c := range s.Credits {
+				out += " " + c.Name + "=" + c.Amount
+			}
+			return out
+		}
+		reconciled := func(inv *stripev1alpha1.StripeInvoice) {
+			GinkgoHelper()
+			_, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+		}
+
+		It("takes credit off after tax, worked out as it's finalized", func() {
+			inv := credited("credit-part", "goodwill 100.00", "welcome 50.00")
+			inv = get(inv)
+			// Stripe finds $44.55 of tax as it works the draft out again.
+			stripe.recalculated = 4455
+			reconciled(inv)
+			Expect(credit(inv)).To(Equal("150.00 goodwill=100.00 welcome=50.00"))
+			got := get(inv).Status
+			Expect(got.State).To(Equal(stripev1alpha1.StripeInvoiceStateOpen))
+			Expect(got.Number).NotTo(BeEmpty())
+			Expect(stripe.stored.Total).To(BeEquivalentTo(49005))
+			Expect(stripe.stored.AmountDue).To(BeEquivalentTo(34005))
+			Expect(stripe.balance).To(BeZero())
+
+			// Read again, nothing more is given.
+			reconciled(inv)
+			Expect(credit(inv)).To(Equal("150.00 goodwill=100.00 welcome=50.00"))
+			Expect(stripe.given[string(inv.UID)]).To(BeEquivalentTo(15000))
+
+			// Voided, Stripe gives the balance back, and it's taken off there.
+			stripe.void()
+			Expect(stripe.balance).To(BeEquivalentTo(-15000))
+			reconciled(inv)
+			Expect(credit(inv)).To(Equal("0.00"))
+			Expect(stripe.balance).To(BeZero())
+			reconciled(inv)
+			Expect(stripe.balance).To(BeZero())
+		})
+
+		It("pays an invoice in full with credit, tax included, and keeps the rest", func() {
+			inv := credited("credit-full", "goodwill 400.00", "welcome 500.00")
+			stripe.recalculated = 4455
+			reconciled(inv)
+			Expect(credit(inv)).To(Equal("490.05 goodwill=400.00 welcome=90.05"))
+			Expect(get(inv).Status.State).To(Equal(stripev1alpha1.StripeInvoiceStatePaid))
+			Expect(stripe.balance).To(BeZero())
+		})
+
+		It("only pays for the lines a credit is for", func() {
+			inv := credited("credit-lines", "other 100.00", "rack 100.00")
+			inv = get(inv)
+			Expect(planCredit([]stripev1alpha1.StripeInvoiceCredit{
+				{Name: "other", Amount: "100.00", LineKeys: []string{"setup"}}, {Name: "rack", Amount: "100.00", LineKeys: []string{"rack"}},
+			}, &stripe.result, 0)).To(HaveExactElements(HaveField("Name", "rack")))
+			Expect(inv.Spec.Credits).To(HaveLen(2))
+		})
+
+		It("leaves the customer's own Stripe balance as it found it", func() {
+			// Staff gave them $100.00 in Stripe, which comes off first.
+			stripe.balance = -10000
+			inv := credited("credit-balance", "goodwill 1000.00")
+			reconciled(inv)
+			Expect(credit(inv)).To(Equal("345.50 goodwill=345.50"))
+			Expect(stripe.balance).To(BeZero())
+
+			// They owe $0.23 from an invoice too small to charge, which
+			// credit for this one doesn't pay.
+			stripe.balance = 23
+			inv = credited("credit-owing", "goodwill 1000.00")
+			reconciled(inv)
+			Expect(credit(inv)).To(Equal("445.50 goodwill=445.50"))
+			Expect(stripe.stored.AmountDue).To(BeEquivalentTo(23))
+			Expect(stripe.balance).To(BeZero(), "the $0.23 is on this invoice, and only there")
+		})
+
+		It("says so when another invoice took some of the credit", func() {
+			inv := credited("credit-taken", "goodwill 100.00", "welcome 50.00")
+			// Someone finalizes an invoice for $80.00 in Stripe just before.
+			stripe.beforeFinalize = func() { stripe.balance += 8000 }
+			reconciled(inv)
+			Expect(credit(inv)).To(Equal("70.00 goodwill=70.00"))
+			Expect(stripe.stored.AmountDue).To(BeEquivalentTo(44550 - 7000))
+		})
+
+		It("takes back what an invoice turned out not to use", func() {
+			inv := credited("credit-less", "goodwill 400.00", "welcome 500.00")
+			stripe.beforeFinalize = func() { stripe.result.Total = 41000 }
+			reconciled(inv)
+			Expect(credit(inv)).To(Equal("410.00 goodwill=400.00 welcome=10.00"))
+			Expect(stripe.balance).To(BeZero())
+		})
+
+		It("gives credit once when finalizing has to be tried again", func() {
+			inv := credited("credit-retry", "goodwill 100.00")
+			stripe.finalizeErr = errors.New("no tax location")
+			for range 3 {
+				_, err := reconcileInvoice(inv)
+				Expect(err).To(HaveOccurred())
+			}
+			Expect(stripe.balance).To(BeEquivalentTo(-10000))
+			Expect(get(inv).Status.CreditsApplied).To(BeEmpty(), "not settled until it's finalized")
+
+			// Finalized, but Stripe can't be asked what it used.
+			stripe.finalizeErr = nil
+			stripe.beforeFinalize = func() { stripe.creditErr = errors.New("Stripe is down") }
+			_, err := reconcileInvoice(inv)
+			Expect(err).To(HaveOccurred())
+			Expect(get(inv).Status.CreditsApplied).To(BeEmpty())
+			stripe.creditErr = nil
+			reconciled(inv)
+			Expect(credit(inv)).To(Equal("100.00 goodwill=100.00"))
+			Expect(stripe.balance).To(BeZero())
+		})
+
+		It("doesn't finalize an invoice it couldn't give credit", func() {
+			inv := credited("credit-down", "goodwill 100.00")
+			stripe.creditErr = errors.New("Stripe is down")
+			_, err := reconcileInvoice(inv)
+			Expect(err).To(HaveOccurred())
+			Expect(stripe.finalized).To(BeEmpty())
+			Expect(condition(inv, stripev1alpha1.StripeInvoiceConditionFinalized).Reason).To(Equal("CreditFailed"))
+		})
+
+		It("takes credit back from an invoice deleted before it's finalized", func() {
+			inv := credited("credit-deleted", "goodwill 100.00")
+			stripe.finalizeErr = errors.New("no tax location")
+			_, err := reconcileInvoice(inv)
+			Expect(err).To(HaveOccurred())
+			Expect(stripe.balance).To(BeEquivalentTo(-10000))
+			Expect(k8sClient.Delete(ctx, inv)).To(Succeed())
+			reconciled(inv)
+			Expect(stripe.balance).To(BeZero())
+		})
+
+		It("settles at nothing for a draft deleted in Stripe", func() {
+			inv := credited("credit-gone", "goodwill 100.00")
+			inv = get(inv)
+			inv.Status.State = stripev1alpha1.StripeInvoiceStateDeleted
+			inv.Status.InvoiceID = "in_draft"
+			Expect(k8sClient.Status().Update(ctx, inv)).To(Succeed())
+			reconciled(inv)
+			Expect(credit(inv)).To(Equal("0.00"))
 		})
 
 		It("keeps the newest payments when an invoice has more than status holds", func() {
