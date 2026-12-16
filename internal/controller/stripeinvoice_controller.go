@@ -52,6 +52,9 @@ type stripeInvoicer interface {
 	PreviewInvoice(ctx context.Context, d stripeinternal.InvoiceDraft) (*stripeinternal.InvoiceResult, error)
 	EnsureDraftInvoice(ctx context.Context, existingID string, d stripeinternal.InvoiceDraft) (*stripeinternal.InvoiceResult, error)
 	FinalizeInvoice(ctx context.Context, id string) (*stripeinternal.InvoiceResult, error)
+	RecalculateInvoice(ctx context.Context, id string) (*stripeinternal.InvoiceResult, error)
+	InvoiceCreditGiven(ctx context.Context, credit stripeinternal.InvoiceCredit) (int64, error)
+	SetInvoiceCredit(ctx context.Context, credit stripeinternal.InvoiceCredit, amount int64) error
 	RetrieveInvoice(ctx context.Context, id string) (*stripeinternal.InvoiceResult, error)
 	DeleteDraftInvoice(ctx context.Context, id string) error
 	DashboardInvoiceURL(id string) string
@@ -337,6 +340,9 @@ func (r *StripeInvoiceReconciler) finalize(ctx context.Context, inv *stripev1alp
 				r.event(inv, "Warning", "DraftNotDeleted",
 					fmt.Sprintf("Preview draft %s was finalized in Stripe, so it can't be deleted; void it there", id))
 			}
+		}
+		if err := r.releaseCredit(ctx, inv, stripe); err != nil {
+			return err
 		}
 	}
 	controllerutil.RemoveFinalizer(inv, StripeInvoiceDraftFinalizer)

@@ -121,6 +121,8 @@ func (f *fakeInvoices) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"id":"in_1","object":"invoice","status":"draft"}`))
 	case r.URL.Path == "/v1/invoices/in_1/lines":
 		_, _ = w.Write([]byte(f.lines))
+	case strings.HasSuffix(r.URL.Path, "/balance_transactions"):
+		_, _ = w.Write([]byte(`{"id":"cbtxn_1","object":"customer_balance_transaction"}`))
 	case r.URL.Path == "/v1/invoiceitems":
 		_, _ = w.Write([]byte(`{"id":"ii_1","object":"invoiceitem"}`))
 	case strings.HasPrefix(r.URL.Path, "/v1/invoiceitems/") && r.Method == http.MethodDelete:

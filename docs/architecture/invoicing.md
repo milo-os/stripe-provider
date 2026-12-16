@@ -245,6 +245,10 @@ status:
       closedAt: 2027-03-03T00:00:00Z
       paymentId: inpay_...
       reason: product_not_received  # Stripe's own word
+  creditsApplied: "100.00"    # account credit it used; set once settled
+  credits:                    # what it used of each in spec.credits
+    - name: support-goodwill
+      amount: "100.00"
   linesHash: 3f9a...          # the spec lines last written
   dashboardUrl: https://dashboard.stripe.com/invoices/in_...
   conditions: [Synced, Finalized, AmountsMatch, PaymentFailed]
@@ -659,6 +663,37 @@ Each change of status is recorded once its write succeeds. A failed attempt
 to charge the invoice doesn't change its status, so the number of attempts
 covered is kept in the `StripeInvoice`'s
 `stripe.billing.miloapis.com/payment-attempts-reported` annotation.
+
+### Account credit
+
+An `Invoice` may name the account's credits it can use (`spec.credits`, see
+billing's [Credits](https://github.com/milo-os/billing/blob/main/docs/enhancements/credits/README.md)).
+They go on the `StripeInvoice`, limited to the lines of their services, and
+come off after tax through the customer's balance: Stripe takes the balance
+off the customer's next invoice as it's finalized, and can't be told which.
+So as an invoice is finalized, the invoice controller:
+
+1. has Stripe work the draft's tax out again, and works out what it uses with
+   billing's `pkg/credits`. A balance staff gave the customer in Stripe comes
+   off first, and an amount they owe from an earlier invoice isn't paid with
+   credit;
+2. records that in `status.credits`, with the customer's balance before it
+   (`status.balanceBeforeCredit`);
+3. gives the customer's balance that much. The change names the
+   `StripeInvoice` in its `datum_credit_for` metadata, so trying again finds
+   it rather than giving it twice. If this fails the invoice isn't
+   finalized;
+4. finalizes the invoice, takes back anything it didn't use, and sets
+   `status.creditsApplied`. Billing sends the account's next invoice only
+   then.
+
+When an invoice is voided, Stripe returns the credit to the customer's
+balance, and the controller takes it back from there: it's the account's to
+use again in billing. The same goes for an invoice deleted before it was
+finalized. One written off as uncollectible keeps its credit.
+
+Another invoice finalized for the customer in the moment between steps 3 and 4
+would take the credit. What's reported is what this one used.
 
 openmeter-provider doesn't project these Stripe invoices as invoices made
 in Stripe: it skips the Stripe invoice of every `StripeInvoice` whose source

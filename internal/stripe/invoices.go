@@ -210,8 +210,11 @@ type InvoiceResult struct {
 	Tax      int64
 	Total    int64
 	// StartingBalance is the customer's balance carried onto the invoice:
-	// positive for what they owe, negative for credit.
+	// positive for what they owe, negative for credit. A draft's is their
+	// balance now.
 	StartingBalance int64
+	// EndingBalance is what's left of it once the invoice is finalized.
+	EndingBalance int64
 	// AmountDue is Total with the starting balance applied.
 	AmountDue int64
 	Lines     []LineResult
@@ -554,13 +557,8 @@ func (c *Client) FinalizeInvoice(ctx context.Context, id string) (*InvoiceResult
 		return nil, fmt.Errorf("retrieving Stripe invoice %s: %w", id, err)
 	}
 	if inv.Status == stripego.InvoiceStatusDraft {
-		// Updating the draft has Stripe work its tax out again from the
-		// customer as it is now, such as one that has since gained an
-		// address.
-		if _, err := c.api.V1Invoices.Update(ctx, id, &stripego.InvoiceUpdateParams{
-			AutomaticTax: &stripego.InvoiceUpdateAutomaticTaxParams{Enabled: stripego.Bool(true)},
-		}); err != nil {
-			return nil, fmt.Errorf("recalculating tax on Stripe invoice %s: %w", id, err)
+		if _, err := c.recalculateTax(ctx, id); err != nil {
+			return nil, err
 		}
 		params := &stripego.InvoiceFinalizeInvoiceParams{AutoAdvance: stripego.Bool(true)}
 		params.AddExpand(expandTaxRates)
@@ -662,7 +660,7 @@ func (c *Client) findDraftInvoice(ctx context.Context, d InvoiceDraft) (string, 
 func (c *Client) invoiceResult(ctx context.Context, inv *stripego.Invoice) (*InvoiceResult, error) {
 	res := &InvoiceResult{
 		ID: inv.ID, Status: string(inv.Status), Subtotal: inv.Subtotal, Total: inv.Total,
-		StartingBalance: inv.StartingBalance, AmountDue: inv.AmountDue,
+		StartingBalance: inv.StartingBalance, EndingBalance: inv.EndingBalance, AmountDue: inv.AmountDue,
 		Number: inv.Number, HostedInvoiceURL: inv.HostedInvoiceURL,
 		AmountPaid: inv.AmountPaid, AmountRemaining: inv.AmountRemaining,
 		DueDate: unixTime(inv.DueDate), AttemptCount: inv.AttemptCount,

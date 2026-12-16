@@ -97,6 +97,16 @@ type StripeInvoiceSpec struct {
 	// +listMapKey=key
 	Lines []StripeInvoiceLine `json:"lines"`
 
+	// Credits, on an Invoice, are the account's credits it may use, in the
+	// order to use them. They come off after tax, through the customer's
+	// balance in Stripe, as it's finalized.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=50
+	// +listType=map
+	// +listMapKey=name
+	Credits []StripeInvoiceCredit `json:"credits,omitempty"`
+
 	// Source is where a real invoice came from. Its ID goes on the Stripe
 	// invoice's metadata, so the source's own records find it.
 	//
@@ -130,6 +140,43 @@ type StripeInvoiceSpec struct {
 	//
 	// +kubebuilder:validation:Optional
 	Finalize bool `json:"finalize,omitempty"`
+}
+
+// StripeInvoiceCredit is account credit an invoice may use.
+type StripeInvoiceCredit struct {
+	// Name is the credit's, in the system the invoice came from.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+
+	// Amount is the most the invoice may use of it.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Pattern=`^[0-9]+(\.[0-9]{1,2})?$`
+	// +kubebuilder:validation:MaxLength=32
+	Amount string `json:"amount"`
+
+	// LineKeys limits it to these lines. Unset, it pays for any line.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=250
+	// +listType=atomic
+	LineKeys []string `json:"lineKeys,omitempty"`
+}
+
+// StripeInvoiceCreditUsed is what an invoice used of a credit.
+type StripeInvoiceCreditUsed struct {
+	// Name is the credit's.
+	//
+	// +kubebuilder:validation:Required
+	Name string `json:"name"`
+
+	// Amount is how much of it came off the invoice.
+	//
+	// +kubebuilder:validation:Required
+	Amount string `json:"amount"`
 }
 
 // StripeInvoiceSourceSystem names the system that made an invoice.
@@ -479,6 +526,30 @@ type StripeInvoiceStatus struct {
 	//
 	// +kubebuilder:validation:Optional
 	AmountDue string `json:"amountDue,omitempty"`
+
+	// CreditsApplied is how much of spec.credits came off the invoice. It's
+	// set once that's settled: when the invoice is finalized, or its draft
+	// is deleted. It goes back to "0.00" if the invoice is voided.
+	//
+	// +kubebuilder:validation:Optional
+	CreditsApplied string `json:"creditsApplied,omitempty"`
+
+	// BalanceBeforeCredit is what the customer's balance in Stripe was
+	// before it was given credit for this invoice, signed as Stripe signs
+	// it: positive for what they owe. What the invoice used of the credit is
+	// told apart from it.
+	//
+	// +kubebuilder:validation:Optional
+	BalanceBeforeCredit string `json:"balanceBeforeCredit,omitempty"`
+
+	// Credits are what the invoice used of each credit, or will as it's
+	// finalized, while creditsApplied is unset.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=50
+	// +listType=map
+	// +listMapKey=name
+	Credits []StripeInvoiceCreditUsed `json:"credits,omitempty"`
 
 	// ExpiresAt is when the StripeInvoice deletes itself: an hour after
 	// it's created for a Preview, a day for a PreviewDraft, which takes

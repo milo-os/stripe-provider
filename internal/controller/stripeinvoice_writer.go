@@ -64,13 +64,18 @@ func (r *StripeInvoiceReconciler) reconcileInvoice(ctx context.Context, inv *str
 			}
 			if result == nil {
 				// The draft is gone from Stripe; status says so.
-				return ctrl.Result{}, nil
+				return ctrl.Result{}, r.settleCredit(ctx, inv, stripe, nil)
 			}
 		}
 		if inv.Spec.Finalize && apimeta.IsStatusConditionTrue(inv.Status.Conditions, stripev1alpha1.StripeInvoiceConditionSynced) {
 			if err := r.ensureInvoicePrefix(ctx, inv, stripe); err != nil {
 				return ctrl.Result{}, errors.Join(err, r.setStatus(ctx, inv, func(s *stripev1alpha1.StripeInvoiceStatus) {
 					setCondition(s, inv, stripev1alpha1.StripeInvoiceConditionFinalized, metav1.ConditionFalse, "NumberingFailed", stripeinternal.ErrorMessage(err))
+				}))
+			}
+			if err := r.giveCredit(ctx, inv, stripe); err != nil {
+				return ctrl.Result{}, errors.Join(err, r.setStatus(ctx, inv, func(s *stripev1alpha1.StripeInvoiceStatus) {
+					setCondition(s, inv, stripev1alpha1.StripeInvoiceConditionFinalized, metav1.ConditionFalse, "CreditFailed", stripeinternal.ErrorMessage(err))
 				}))
 			}
 			result, err := stripe.FinalizeInvoice(ctx, inv.Status.InvoiceID)
@@ -80,6 +85,9 @@ func (r *StripeInvoiceReconciler) reconcileInvoice(ctx context.Context, inv *str
 				}))
 			}
 			if err := r.setStatus(ctx, inv, func(s *stripev1alpha1.StripeInvoiceStatus) { applyInvoiceState(s, inv, result, r.now()) }); err != nil {
+				return ctrl.Result{}, err
+			}
+			if err := r.settleCredit(ctx, inv, stripe, result); err != nil {
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{RequeueAfter: invoiceRefreshInterval}, nil
@@ -157,16 +165,22 @@ func (r *StripeInvoiceReconciler) syncInvoice(ctx context.Context, inv *stripev1
 // keeps reading it every few hours until it's settled: paid or void, with
 // no refund or dispute still undecided.
 func (r *StripeInvoiceReconciler) refreshInvoice(ctx context.Context, inv *stripev1alpha1.StripeInvoice, stripe stripeInvoicer) (ctrl.Result, error) {
-	if inv.Status.State == stripev1alpha1.StripeInvoiceStateDeleted || inv.Status.InvoiceID == "" {
+	if inv.Status.State == stripev1alpha1.StripeInvoiceStateDeleted {
+		return ctrl.Result{}, r.settleCredit(ctx, inv, stripe, nil)
+	}
+	if inv.Status.InvoiceID == "" {
 		return ctrl.Result{}, nil
 	}
 	result, err := stripe.RetrieveInvoice(ctx, inv.Status.InvoiceID)
 	if errors.Is(err, stripeinternal.ErrInvoiceMissing) && !invoiceFinalized(inv) {
-		return ctrl.Result{}, r.setStatus(ctx, inv, func(s *stripev1alpha1.StripeInvoiceStatus) {
+		if err := r.setStatus(ctx, inv, func(s *stripev1alpha1.StripeInvoiceStatus) {
 			s.State = stripev1alpha1.StripeInvoiceStateDeleted
 			setCondition(s, inv, stripev1alpha1.StripeInvoiceConditionSynced, metav1.ConditionFalse, "Deleted",
 				fmt.Sprintf("Stripe draft %s was deleted in Stripe", inv.Status.InvoiceID))
-		})
+		}); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.settleCredit(ctx, inv, stripe, nil)
 	}
 	if err != nil {
 		return ctrl.Result{}, err
@@ -180,6 +194,9 @@ func (r *StripeInvoiceReconciler) refreshInvoice(ctx context.Context, inv *strip
 		}
 	})
 	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.settleCredit(ctx, inv, stripe, result); err != nil {
 		return ctrl.Result{}, err
 	}
 	switch inv.Status.State {

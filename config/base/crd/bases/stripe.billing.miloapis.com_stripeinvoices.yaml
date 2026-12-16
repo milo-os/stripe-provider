@@ -85,6 +85,43 @@ spec:
                 required:
                 - name
                 type: object
+              credits:
+                description: |-
+                  Credits, on an Invoice, are the account's credits it may use, in the
+                  order to use them. They come off after tax, through the customer's
+                  balance in Stripe, as it's finalized.
+                items:
+                  description: StripeInvoiceCredit is account credit an invoice may
+                    use.
+                  properties:
+                    amount:
+                      description: Amount is the most the invoice may use of it.
+                      maxLength: 32
+                      pattern: ^[0-9]+(\.[0-9]{1,2})?$
+                      type: string
+                    lineKeys:
+                      description: LineKeys limits it to these lines. Unset, it pays
+                        for any line.
+                      items:
+                        type: string
+                      maxItems: 250
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    name:
+                      description: Name is the credit's, in the system the invoice
+                        came from.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                  required:
+                  - amount
+                  - name
+                  type: object
+                maxItems: 50
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               currency:
                 default: USD
                 description: Currency is the ISO 4217 currency of the amounts. USD
@@ -316,6 +353,13 @@ spec:
               amountRemaining:
                 description: AmountRemaining is what's still owed.
                 type: string
+              balanceBeforeCredit:
+                description: |-
+                  BalanceBeforeCredit is what the customer's balance in Stripe was
+                  before it was given credit for this invoice, signed as Stripe signs
+                  it: positive for what they owe. What the invoice used of the credit is
+                  told apart from it.
+                type: string
               conditions:
                 description: Conditions represent the latest available observations.
                 items:
@@ -434,6 +478,35 @@ spec:
                 x-kubernetes-list-map-keys:
                 - id
                 x-kubernetes-list-type: map
+              credits:
+                description: |-
+                  Credits are what the invoice used of each credit, or will as it's
+                  finalized, while creditsApplied is unset.
+                items:
+                  description: StripeInvoiceCreditUsed is what an invoice used of
+                    a credit.
+                  properties:
+                    amount:
+                      description: Amount is how much of it came off the invoice.
+                      type: string
+                    name:
+                      description: Name is the credit's.
+                      type: string
+                  required:
+                  - amount
+                  - name
+                  type: object
+                maxItems: 50
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              creditsApplied:
+                description: |-
+                  CreditsApplied is how much of spec.credits came off the invoice. It's
+                  set once that's settled: when the invoice is finalized, or its draft
+                  is deleted. It goes back to "0.00" if the invoice is voided.
+                type: string
               dashboardUrl:
                 description: DashboardURL opens the draft in the Stripe dashboard.
                 type: string
