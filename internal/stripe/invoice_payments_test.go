@@ -233,6 +233,10 @@ func TestRetrieveInvoice_OpenPayments(t *testing.T) {
 			Time: unix(1796083200), Method: method,
 		}}
 	}
+	actionRequired := func(payments []PaymentResult) []PaymentResult {
+		payments[0].ActionRequired = true
+		return payments
+	}
 	for _, tc := range []struct {
 		name, payment string
 		want          []PaymentResult
@@ -260,7 +264,7 @@ func TestRetrieveInvoice_OpenPayments(t *testing.T) {
 			payment: openPayment(`{"id":"pi_1","object":"payment_intent","status":"requires_action",
 			  "latest_charge":null,"last_payment_error":null,"payment_method":` + defaultCard + `,
 			  "next_action":{"type":"use_stripe_sdk"}}`),
-			want: pending(card),
+			want: actionRequired(pending(card)),
 		},
 		{
 			// The customer chose to pay by bank transfer and hasn't sent it.

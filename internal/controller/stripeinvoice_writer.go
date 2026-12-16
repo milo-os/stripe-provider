@@ -328,7 +328,7 @@ func invoicePayments(result *stripeinternal.InvoiceResult) []stripev1alpha1.Stri
 	for _, p := range newest(result.Payments, maxStatusPayments) {
 		payment := stripev1alpha1.StripeInvoicePayment{
 			ID: p.ID, Status: p.Status, Amount: majorUnits(p.Amount), Time: metav1.NewTime(p.Time),
-			FailureReason: string(p.FailureReason), Reference: p.Reference,
+			FailureReason: string(p.FailureReason), ActionRequired: p.ActionRequired, Reference: p.Reference,
 		}
 		if m := p.Method; m != nil {
 			payment.Method = &stripev1alpha1.StripeInvoicePaymentMethod{
@@ -410,6 +410,8 @@ func applyInvoiceState(s *stripev1alpha1.StripeInvoiceStatus, inv *stripev1alpha
 	s.FinalizedAt = metaTime(result.FinalizedAt)
 	s.PaidAt = metaTime(result.PaidAt)
 	s.DueDate = metaTime(result.DueDate)
+	s.PaymentAttempts = result.AttemptCount
+	s.NextPaymentAttempt = metaTime(result.NextPaymentAttempt)
 	s.VoidedAt = metaTime(result.VoidedAt)
 	s.MarkedUncollectibleAt = metaTime(result.MarkedUncollectibleAt)
 	s.Payments = invoicePayments(result)

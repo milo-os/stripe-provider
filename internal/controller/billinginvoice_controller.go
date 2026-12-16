@@ -15,6 +15,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -53,7 +54,9 @@ const (
 // to finalize, so StripeInvoiceReconciler writes its draft, checks Stripe's
 // amounts against the lines, and finalizes it. What Stripe reports on the
 // StripeInvoice is copied onto the Invoice's status, as openmeter-provider
-// does for the invoices it projects.
+// does for the invoices it projects. Each change of it, and each failed
+// payment, is recorded on the account's activity timeline (see
+// billinginvoice_events.go).
 //
 // Invoices without lines are a provider's own, and are left alone.
 type BillingInvoiceReconciler struct {
@@ -63,13 +66,18 @@ type BillingInvoiceReconciler struct {
 	// charge pricing.
 	ProviderConfigName string
 
+	// Recorder records what happens to the invoices on the activity
+	// timeline.
+	Recorder record.EventRecorder
+
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 }
 
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=invoices,verbs=get;list;watch
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=invoices/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripeinvoices,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripeinvoices,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripeproviderconfigs,verbs=get;list;watch
 
 // Reconcile writes one billing Invoice to Stripe.
@@ -138,18 +146,25 @@ func (r *BillingInvoiceReconciler) createStripeInvoice(ctx context.Context, inv 
 	return ctrl.Result{}, r.setNotReady(ctx, inv, invoiceReasonWriting, "Writing the invoice to Stripe")
 }
 
-// project copies what Stripe reports on si onto inv's status.
+// project copies what Stripe reports on si onto inv's status, and records
+// what changed on the activity timeline.
 func (r *BillingInvoiceReconciler) project(ctx context.Context, inv *billingv1alpha1.Invoice, si *stripev1alpha1.StripeInvoice) (ctrl.Result, error) {
 	base := inv.DeepCopy()
 	now := r.now()
 	requeue := projectBillingInvoice(inv, si, now)
-	if equality.Semantic.DeepEqual(base.Status, inv.Status) {
-		return requeue, nil
+	if !equality.Semantic.DeepEqual(base.Status, inv.Status) {
+		// Only if the status is as it was read: from an older copy, a change
+		// already recorded would be recorded again.
+		if err := r.Client.Status().Patch(ctx, inv, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{RequeueAfter: time.Second}, nil
+			}
+			return ctrl.Result{}, fmt.Errorf("updating Invoice %s status: %w", inv.Name, err)
+		}
+		recordInvoiceEvents(r.Recorder, inv, invoiceStatusEvents(inv, base.Status,
+			si.Status.State == stripev1alpha1.StripeInvoiceStateUncollectible)...)
 	}
-	if err := r.Client.Status().Patch(ctx, inv, client.MergeFrom(base)); err != nil {
-		return ctrl.Result{}, fmt.Errorf("updating Invoice %s status: %w", inv.Name, err)
-	}
-	return requeue, nil
+	return r.reportPaymentAttempt(ctx, inv, si, requeue)
 }
 
 // projectBillingInvoice writes si's state onto inv.Status, and says when
@@ -428,6 +443,9 @@ var hasLines = predicate.NewPredicateFuncs(func(obj client.Object) bool {
 // SetupWithManager wires the reconciler.
 func (r *BillingInvoiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.Client = mgr.GetClient()
+	if r.Recorder == nil {
+		r.Recorder = mgr.GetEventRecorderFor("stripe-provider") //nolint:staticcheck // SA1019: the events/v1 recorder can't set annotations, which timeline events need.
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("billinginvoice").
 		For(&billingv1alpha1.Invoice{}, builder.WithPredicates(hasLines)).
