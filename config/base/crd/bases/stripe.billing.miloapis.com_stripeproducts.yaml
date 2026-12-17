@@ -18,6 +18,9 @@ spec:
     - jsonPath: .spec.sku
       name: SKU
       type: string
+    - jsonPath: .spec.location
+      name: Location
+      type: string
     - jsonPath: .status.productId
       name: Product
       type: string
@@ -42,7 +45,8 @@ spec:
           StripeProduct keeps a Stripe Product in step with the ServicePricings of
           one SKU, so invoice lines can name what was sold. The stripe-provider
           creates one in the pricings' namespace for each SKU, and one for each
-          list pricing without a SKU. Nobody else writes them. A price changing
+          list pricing without a SKU; for pricings taxed at their facility, one for
+          each Location they're sold at. Nobody else writes them. A price changing
           never changes the Product: lines carry their own unit price.
         properties:
           apiVersion:
@@ -70,6 +74,15 @@ spec:
               one pricing without a SKU and the customer pricings based on it. Exactly
               one of sku and pricingRef is set.
             properties:
+              location:
+                description: |-
+                  Location is the Milo Location this Product is sold at, for pricings
+                  taxed at their facility (tax.location Facility): they have a Product
+                  for each Location they're sold at, taxed at its StripeTaxLocation's
+                  address. Unset for pricings taxed at the customer's address.
+                maxLength: 63
+                minLength: 1
+                type: string
               pricingRef:
                 description: |-
                   PricingRef names the one list ServicePricing, in this namespace, that
@@ -194,6 +207,11 @@ spec:
                 description: |-
                   TaxCode is the Product's Stripe tax code, from the newest list
                   pricing. Empty when it has none, so the account's default applies.
+                type: string
+              taxLocationId:
+                description: |-
+                  TaxLocationID is the Stripe tax location the Product is taxed at, its
+                  performance location. Empty when it's taxed at the customer's address.
                 type: string
             type: object
         type: object

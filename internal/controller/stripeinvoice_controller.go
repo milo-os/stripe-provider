@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -243,18 +244,22 @@ func (r *StripeInvoiceReconciler) invoiceDraft(ctx context.Context, inv *stripev
 		}
 	}
 	for _, l := range inv.Spec.Lines {
-		productID, productTaxCode, sku, waiting, err := r.lineProduct(ctx, l.ServicePricingRef)
+		sold, waiting, err := r.lineProduct(ctx, l.ServicePricingRef, l.Location)
 		if err != nil || waiting != nil {
 			return nil, waiting, err
 		}
-		metadata := l.Metadata
-		if sku != "" {
-			// The SKU is internal, for tracking and reporting: it goes on the
-			// line's metadata, never its description.
-			metadata = map[string]string{"sku": sku}
-			for k, v := range l.Metadata {
+		productID, productTaxCode, sku := sold.id, sold.taxCode, sold.sku
+		// The SKU is internal, for tracking and reporting: it goes on the
+		// line's metadata, never its description. So does the Location, whose
+		// city the description has.
+		metadata := map[string]string{}
+		for k, v := range map[string]string{"sku": sku, "location": l.Location} {
+			if v != "" {
 				metadata[k] = v
 			}
+		}
+		for k, v := range l.Metadata {
+			metadata[k] = v
 		}
 		line := stripeinternal.InvoiceLine{
 			Key:         l.Key,
@@ -278,6 +283,18 @@ func (r *StripeInvoiceReconciler) invoiceDraft(ctx context.Context, inv *stripev
 				line.TaxCode = t.Code
 			}
 		}
+		switch {
+		case !sold.atFacility:
+		case line.UnitAmount.IsNegative():
+			// Stripe writes a credit without its Product, so it would give back
+			// tax at the customer's address, which was never charged.
+			line.TaxCode = stripeinternal.NontaxableTaxCode
+			metadata["facility_credit"] = "untaxed"
+		case line.TaxCode != "" && line.TaxCode != productTaxCode:
+			// Nor could it have a tax code of its own and its facility's address.
+			return nil, &waitReason{"WaitingForProduct", fmt.Sprintf(
+				"line %s is taxed at its facility, and its tax code %s isn't its product's, %s", l.Key, line.TaxCode, taxCodeLabel(productTaxCode))}, nil
+		}
 		if l.DiscountPercent != "" {
 			line.DiscountPercent = decimal.RequireFromString(l.DiscountPercent)
 		}
@@ -289,9 +306,16 @@ func (r *StripeInvoiceReconciler) invoiceDraft(ctx context.Context, inv *stripev
 	return draft, nil, nil
 }
 
-// lineProduct is the Stripe Product of a pricing, its StripeProduct's, and
-// the pricing's SKU.
-func (r *StripeInvoiceReconciler) lineProduct(ctx context.Context, ref stripev1alpha1.ServicePricingRef) (string, string, string, *waitReason, error) {
+// soldProduct is what an invoice line sells in Stripe.
+type soldProduct struct {
+	id, taxCode, sku string
+	// atFacility is set for one taxed at its Location's address.
+	atFacility bool
+}
+
+// lineProduct is the Stripe Product of a pricing, its StripeProduct's: for
+// one taxed at its facility, the one at the line's Location.
+func (r *StripeInvoiceReconciler) lineProduct(ctx context.Context, ref stripev1alpha1.ServicePricingRef, location string) (soldProduct, *waitReason, error) {
 	ns := ref.Namespace
 	if ns == "" {
 		ns = billingv1alpha1.DefaultServicePricingNamespace
@@ -299,23 +323,39 @@ func (r *StripeInvoiceReconciler) lineProduct(ctx context.Context, ref stripev1a
 	var sp billingv1alpha1.ServicePricing
 	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.Name}, &sp); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", "", "", &waitReason{"WaitingForProduct", fmt.Sprintf("ServicePricing %s/%s doesn't exist", ns, ref.Name)}, nil
+			return soldProduct{}, &waitReason{"WaitingForProduct", fmt.Sprintf("ServicePricing %s/%s doesn't exist", ns, ref.Name)}, nil
 		}
-		return "", "", "", nil, fmt.Errorf("getting ServicePricing %s/%s: %w", ns, ref.Name, err)
+		return soldProduct{}, nil, fmt.Errorf("getting ServicePricing %s/%s: %w", ns, ref.Name, err)
+	}
+	atFacility := sp.Spec.Tax.AtFacility()
+	if !atFacility {
+		location = ""
+	} else if !slices.Contains(productLocations(&sp), location) {
+		return soldProduct{}, &waitReason{"WaitingForProduct", fmt.Sprintf(
+			"ServicePricing %s is taxed at its facility, and the line's location %q isn't one it's sold at", ref.Name, location)}, nil
 	}
 	var product stripev1alpha1.StripeProduct
-	name := stripeProductName(&sp)
+	name := stripeProductNameAt(&sp, location)
 	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &product); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", "", "", &waitReason{"WaitingForProduct", fmt.Sprintf("ServicePricing %s has no StripeProduct yet", ref.Name)}, nil
+			return soldProduct{}, &waitReason{"WaitingForProduct", fmt.Sprintf("ServicePricing %s has no StripeProduct yet", ref.Name)}, nil
 		}
-		return "", "", "", nil, fmt.Errorf("getting StripeProduct %s: %w", name, err)
+		return soldProduct{}, nil, fmt.Errorf("getting StripeProduct %s: %w", name, err)
 	}
 	if product.Status.ProductID == "" ||
 		!apimeta.IsStatusConditionTrue(product.Status.Conditions, stripev1alpha1.StripeProductConditionReady) {
-		return "", "", "", &waitReason{"WaitingForProduct", fmt.Sprintf("StripeProduct %s isn't ready", name)}, nil
+		return soldProduct{}, &waitReason{"WaitingForProduct", productNotReady(&product)}, nil
 	}
-	return product.Status.ProductID, product.Status.TaxCode, sp.Spec.SKU, nil, nil
+	return soldProduct{id: product.Status.ProductID, taxCode: product.Status.TaxCode, sku: sp.Spec.SKU, atFacility: atFacility}, nil, nil
+}
+
+// productNotReady says why a StripeProduct can't be sold yet.
+func productNotReady(product *stripev1alpha1.StripeProduct) string {
+	msg := fmt.Sprintf("StripeProduct %s isn't ready", product.Name)
+	if c := apimeta.FindStatusCondition(product.Status.Conditions, stripev1alpha1.StripeProductConditionReady); c != nil && c.Reason == "WaitingForTaxLocation" {
+		msg += ": " + c.Message
+	}
+	return msg
 }
 
 // finalize deletes a PreviewDraft's Stripe draft, then lets the

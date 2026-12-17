@@ -4,6 +4,7 @@
 
 resources:
   - stripeproviderconfig.yaml
+  - stripetaxlocation.yaml
   - stripepaymentmethod.yaml
   - stripecustomer.yaml
   - stripeinvoice.yaml

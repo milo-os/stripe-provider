@@ -387,6 +387,65 @@ var _ = Describe("StripeInvoice", func() {
 		Expect(stripe.previews).To(HaveLen(1))
 	})
 
+	It("taxes a line where its facility is, or doesn't write it", func() {
+		readyCustomer("racks-co")
+		sp := &billingv1alpha1.ServicePricing{
+			ObjectMeta: metav1.ObjectMeta{Name: "facility-rack-v1", Namespace: pricingNS},
+			Spec: billingv1alpha1.ServicePricingSpec{
+				ChargeType: billingv1alpha1.ChargeTypeRecurring, Currency: "USD", Amount: "330.00",
+				Interval: billingv1alpha1.ChargeIntervalMonthly, SKU: "COLO-RACK",
+				Tax:       &billingv1alpha1.PricingTax{Code: "txcd_20030000", Location: billingv1alpha1.TaxLocationFacility},
+				Locations: []billingv1alpha1.PricingLocation{{Name: "dal-1"}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, sp)).To(Succeed())
+		line := func(name, location, code, unit string) *stripev1alpha1.StripeInvoice {
+			inv := invoice(name, "racks-co", sp.Name, stripev1alpha1.StripeInvoicePurposePreview)
+			l := &inv.Spec.Lines[0]
+			l.Location, l.DiscountPercent, l.Tax = location, "", &stripev1alpha1.StripeInvoiceLineTax{Code: code}
+			l.Quantity, l.UnitAmount, l.Amount = "1", unit, unit
+			Expect(k8sClient.Create(ctx, inv)).To(Succeed())
+			_, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			return get(inv)
+		}
+		waiting := func(inv *stripev1alpha1.StripeInvoice) string {
+			c := apimeta.FindStatusCondition(inv.Status.Conditions, stripev1alpha1.StripeInvoiceConditionReady)
+			Expect(c).NotTo(BeNil())
+			Expect(c.Status).To(Equal(metav1.ConditionFalse))
+			return c.Message
+		}
+		Expect(waiting(line("facility-no-place", "", "txcd_20030000", "330.00"))).To(ContainSubstring("isn't one it's sold at"))
+		Expect(waiting(line("facility-no-product", "dal-1", "txcd_20030000", "330.00"))).To(ContainSubstring("has no StripeProduct yet"))
+		Expect(stripe.previews).To(BeEmpty())
+
+		product := &stripev1alpha1.StripeProduct{
+			ObjectMeta: metav1.ObjectMeta{Name: stripeProductNameAt(sp, "dal-1"), Namespace: pricingNS},
+			Spec:       stripev1alpha1.StripeProductSpec{SKU: "COLO-RACK", Location: "dal-1"},
+		}
+		Expect(k8sClient.Create(ctx, product)).To(Succeed())
+		product.Status.ProductID, product.Status.TaxCode = "datum_rack_dal", "txcd_20030000"
+		apimeta.SetStatusCondition(&product.Status.Conditions, metav1.Condition{
+			Type: stripev1alpha1.StripeProductConditionReady, Status: metav1.ConditionTrue, Reason: "Synced",
+		})
+		Expect(k8sClient.Status().Update(ctx, product)).To(Succeed())
+
+		line("facility-there", "dal-1", "txcd_20030000", "330.00")
+		Expect(stripe.previews).To(HaveLen(1))
+		sent := stripe.previews[0].Lines[0]
+		Expect(sent.ProductID).To(Equal("datum_rack_dal"))
+		Expect(sent.TaxCode).To(Equal(sent.ProductTaxCode), "or it'd be written without its Product")
+		Expect(sent.Metadata).To(HaveKeyWithValue("location", "dal-1"))
+
+		Expect(waiting(line("facility-own-code", "dal-1", "txcd_10000000", "330.00"))).To(ContainSubstring("isn't its product's"))
+
+		// A credit can't name its Product, so it can't give back tax there.
+		line("facility-credit", "dal-1", "txcd_20030000", "-330.00")
+		Expect(stripe.previews).To(HaveLen(2))
+		Expect(stripe.previews[1].Lines[0].TaxCode).To(Equal(stripeinternal.NontaxableTaxCode))
+		Expect(stripe.previews[1].Lines[0].Metadata).To(HaveKeyWithValue("facility_credit", "untaxed"))
+	})
+
 	It("keeps the pricing's SKU in the line's metadata, not its description", func() {
 		readyCustomer("cyberdyne")
 		sp := &billingv1alpha1.ServicePricing{

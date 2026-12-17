@@ -22,7 +22,8 @@ in the billing repo for the full design.
 | `StripeProviderConfig` | Cluster | Operator-configured Stripe SDK settings (publishable key) referenced by a `PaymentMethodClass.spec.parametersRef`. |
 | `StripePaymentMethod` | Namespace | Provider-owned state for a single `PaymentMethod`. Child of the parent `PaymentMethod` via `ownerReference`. |
 | `StripeCustomer` | Namespace | The Stripe `Customer` for a `BillingAccount`, named after it and owned by it. `status.stripeCustomerId` is what invoicing providers bill, so an account with payment terms can be invoiced without a card. |
-| `StripeProduct` | Namespace | The Stripe `Product` for one SKU of the catalog (or one list `ServicePricing` without a SKU), named and taxed as its newest list pricing. Invoice lines name it. See [`docs/architecture/invoicing.md`](docs/architecture/invoicing.md#stripeproduct). |
+| `StripeProduct` | Namespace | The Stripe `Product` for one SKU of the catalog (or one list `ServicePricing` without a SKU), named and taxed as its newest list pricing. A SKU taxed at its facility has one for each Location. Invoice lines name it. See [`docs/architecture/invoicing.md`](docs/architecture/invoicing.md#stripeproduct). |
+| `StripeTaxLocation` | Namespace | The street address that charges at one Milo Location are taxed at, for pricings with `tax.location: Facility`. Operators write it; customers can't read it. See [`docs/architecture/invoicing.md`](docs/architecture/invoicing.md#stripetaxlocation). |
 | `StripeInvoice` | Namespace | An invoice for Stripe to work out, as lines with a Product, quantity, unit price, service period and tax. It previews (Stripe's preview with nothing created, or a draft for staff to open in the dashboard, deleted after a day) or writes a real invoice: a draft kept in step with its lines, finalized on request, its payment state read from Stripe. See [`docs/architecture/invoicing.md`](docs/architecture/invoicing.md#invoice-controller). |
 
 ## Invoicing
@@ -59,7 +60,9 @@ settings on every line. See
   (`invoice_settings.custom_fields`).
 - **Product controllers** — give every `ServicePricing` a
   `StripeProduct`, one per SKU, and keep its Stripe `Product`'s name, tax
-  code and active flag in step with the newest list pricing.
+  code and active flag in step with the newest list pricing. A pricing
+  taxed at its facility gets a Product for each Location, taxed at the
+  address in that Location's `StripeTaxLocation`.
 - **StripeInvoice controller** — has Stripe preview a `StripeInvoice`, or
   make it a draft for the dashboard, and deletes it, with its draft, once it
   expires. For a real invoice (`purpose: Invoice`) it keeps a Stripe draft in

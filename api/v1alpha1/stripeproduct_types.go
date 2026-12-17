@@ -39,6 +39,16 @@ type StripeProductSpec struct {
 	//
 	// +kubebuilder:validation:Optional
 	PricingRef *ServicePricingLocalRef `json:"pricingRef,omitempty"`
+
+	// Location is the Milo Location this Product is sold at, for pricings
+	// taxed at their facility (tax.location Facility): they have a Product
+	// for each Location they're sold at, taxed at its StripeTaxLocation's
+	// address. Unset for pricings taxed at the customer's address.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Location string `json:"location,omitempty"`
 }
 
 // ServicePricingLocalRef is an in-namespace reference to a billing
@@ -71,6 +81,12 @@ type StripeProductStatus struct {
 	//
 	// +kubebuilder:validation:Optional
 	TaxCode string `json:"taxCode,omitempty"`
+
+	// TaxLocationID is the Stripe tax location the Product is taxed at, its
+	// performance location. Empty when it's taxed at the customer's address.
+	//
+	// +kubebuilder:validation:Optional
+	TaxLocationID string `json:"taxLocationId,omitempty"`
 
 	// Active is false once no ServicePricing stands for the Product. Stripe
 	// keeps an invoiced Product, so it's archived rather than deleted, and
@@ -105,12 +121,14 @@ type StripeProductStatus struct {
 // StripeProduct keeps a Stripe Product in step with the ServicePricings of
 // one SKU, so invoice lines can name what was sold. The stripe-provider
 // creates one in the pricings' namespace for each SKU, and one for each
-// list pricing without a SKU. Nobody else writes them. A price changing
+// list pricing without a SKU; for pricings taxed at their facility, one for
+// each Location they're sold at. Nobody else writes them. A price changing
 // never changes the Product: lines carry their own unit price.
 //
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="SKU",type=string,JSONPath=`.spec.sku`
+// +kubebuilder:printcolumn:name="Location",type=string,JSONPath=`.spec.location`
 // +kubebuilder:printcolumn:name="Product",type=string,JSONPath=`.status.productId`
 // +kubebuilder:printcolumn:name="Tax code",type=string,JSONPath=`.status.taxCode`
 // +kubebuilder:printcolumn:name="Active",type=boolean,JSONPath=`.status.active`

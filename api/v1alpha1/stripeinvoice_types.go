@@ -237,6 +237,15 @@ type StripeInvoiceLine struct {
 	// +kubebuilder:validation:Required
 	ServicePricingRef ServicePricingRef `json:"servicePricingRef"`
 
+	// Location is the Milo Location the line's service is supplied at, when
+	// it's at one. It's kept in the line's metadata. A line whose pricing is
+	// taxed at its facility needs one: it's written with the Product for
+	// that Location, and taxed at its address.
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=63
+	Location string `json:"location,omitempty"`
+
 	// Quantity is how many are charged, as a positive decimal string.
 	//
 	// +kubebuilder:validation:Required

@@ -1,0 +1,28 @@
+# StripeTaxLocation holds the street address of a facility, which is
+# internal: no role here reads it. Registering it as a ProtectedResource
+# puts its permissions in the authorization model, so the controller and
+# platform configuration can use it.
+apiVersion: iam.miloapis.com/v1alpha1
+kind: ProtectedResource
+metadata:
+  name: stripe.billing.miloapis.com-stripetaxlocation
+spec:
+  serviceRef:
+    name: "stripe.billing.miloapis.com"
+  kind: StripeTaxLocation
+  plural: stripetaxlocations
+  singular: stripetaxlocation
+  permissions:
+    - list
+    - get
+    - create
+    - update
+    - patch
+    - delete
+    - watch
+  subresources:
+    - name: status
+      permissions:
+        - get
+        - update
+        - patch

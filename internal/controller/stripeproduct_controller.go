@@ -37,8 +37,8 @@ type stripeProductEnsurer interface {
 
 // ServicePricingProductReconciler gives every ServicePricing a
 // StripeProduct to stand for it: one per SKU, or one per list pricing
-// without a SKU. It only creates them; the StripeProductReconciler does
-// the rest.
+// without a SKU. One taxed at its facility has one for each Location it's
+// sold at. It only creates them; the StripeProductReconciler does the rest.
 type ServicePricingProductReconciler struct {
 	Client client.Client
 }
@@ -55,16 +55,19 @@ func (r *ServicePricingProductReconciler) Reconcile(ctx context.Context, req rec
 		return ctrl.Result{}, nil
 	}
 
-	product := &stripev1alpha1.StripeProduct{
-		ObjectMeta: metav1.ObjectMeta{Name: stripeProductName(&sp), Namespace: sp.Namespace},
-	}
-	if sku := sp.Spec.SKU; sku != "" {
-		product.Spec.SKU = sku
-	} else {
-		product.Spec.PricingRef = &stripev1alpha1.ServicePricingLocalRef{Name: listPricingName(&sp)}
-	}
-	if err := r.Client.Create(ctx, product); err != nil && !apierrors.IsAlreadyExists(err) {
-		return ctrl.Result{}, fmt.Errorf("creating StripeProduct %s: %w", product.Name, err)
+	for _, location := range productLocations(&sp) {
+		product := &stripev1alpha1.StripeProduct{
+			ObjectMeta: metav1.ObjectMeta{Name: stripeProductNameAt(&sp, location), Namespace: sp.Namespace},
+			Spec:       stripev1alpha1.StripeProductSpec{Location: location},
+		}
+		if sku := sp.Spec.SKU; sku != "" {
+			product.Spec.SKU = sku
+		} else {
+			product.Spec.PricingRef = &stripev1alpha1.ServicePricingLocalRef{Name: listPricingName(&sp)}
+		}
+		if err := r.Client.Create(ctx, product); err != nil && !apierrors.IsAlreadyExists(err) {
+			return ctrl.Result{}, fmt.Errorf("creating StripeProduct %s: %w", product.Name, err)
+		}
 	}
 	return ctrl.Result{}, nil
 }
@@ -96,6 +99,7 @@ type StripeProductReconciler struct {
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=servicepricings,verbs=get;list;watch
 // +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripeproducts,verbs=get;list;watch
 // +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripeproducts/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripetaxlocations,verbs=get;list;watch
 // +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripeproviderconfigs,verbs=get;list;watch
 
 func (r *StripeProductReconciler) Reconcile(ctx context.Context, req reconcile.Request) (ctrl.Result, error) {
@@ -132,12 +136,34 @@ func (r *StripeProductReconciler) Reconcile(ctx context.Context, req reconcile.R
 		logger.V(1).Info("no ServicePricing stands for StripeProduct; nothing to sync", "stripeProduct", product.Name)
 		return ctrl.Result{}, nil
 	}
-	syncErr := stripe.EnsureProduct(ctx, details)
-
 	before := product.Status.DeepCopy()
 	product.Status.ObservedGeneration = product.Generation
+	var syncErr error
+	if location := product.Spec.Location; location != "" {
+		details.Metadata["datum_location"] = location
+		var waiting string
+		if details.TaxLocationID, waiting, err = r.taxLocation(ctx, &product); err != nil {
+			return ctrl.Result{}, err
+		}
+		if waiting != "" {
+			// Made without one, it would be taxed at the customer's address.
+			apimeta.SetStatusCondition(&product.Status.Conditions, metav1.Condition{
+				Type: stripev1alpha1.StripeProductConditionReady, Status: metav1.ConditionFalse,
+				Reason: "WaitingForTaxLocation", Message: waiting, ObservedGeneration: product.Generation,
+			})
+			if !equalProductStatus(before, &product.Status) {
+				if err := r.Client.Status().Update(ctx, &product); err != nil {
+					return ctrl.Result{}, fmt.Errorf("updating StripeProduct status: %w", err)
+				}
+			}
+			return ctrl.Result{}, nil
+		}
+	}
+	syncErr = stripe.EnsureProduct(ctx, details)
+
 	if syncErr == nil {
 		product.Status.ProductID = details.ID
+		product.Status.TaxLocationID = details.TaxLocationID
 		product.Status.Name = details.Name
 		product.Status.TaxCode = details.TaxCode
 		product.Status.Active = details.Active
@@ -175,6 +201,23 @@ func (r *StripeProductReconciler) Reconcile(ctx context.Context, req reconcile.R
 	return ctrl.Result{}, syncErr
 }
 
+// taxLocation is the Stripe tax location of the address a Product's
+// Location is taxed at, or why there isn't one yet.
+func (r *StripeProductReconciler) taxLocation(ctx context.Context, product *stripev1alpha1.StripeProduct) (id, waiting string, err error) {
+	name := product.Spec.Location
+	var loc stripev1alpha1.StripeTaxLocation
+	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: product.Namespace, Name: name}, &loc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", fmt.Sprintf("Location %s has no StripeTaxLocation, so there's no address to tax it at", name), nil
+		}
+		return "", "", fmt.Errorf("getting StripeTaxLocation %s: %w", name, err)
+	}
+	if !taxLocationReady(&loc) {
+		return "", fmt.Sprintf("Stripe doesn't have StripeTaxLocation %s's address yet", name), nil
+	}
+	return loc.Status.TaxLocationID, "", nil
+}
+
 func (r *StripeProductReconciler) buildStripeClient(ctx context.Context) (stripeProductEnsurer, error) {
 	if r.stripeClientFactory != nil {
 		return r.stripeClientFactory(), nil
@@ -186,8 +229,25 @@ func (r *StripeProductReconciler) buildStripeClient(ctx context.Context) (stripe
 	return stripeinternal.NewClient(cfg), nil
 }
 
+// productsAt is the Products taxed at a StripeTaxLocation's address.
+func (r *StripeProductReconciler) productsAt(ctx context.Context, obj client.Object) []reconcile.Request {
+	var products stripev1alpha1.StripeProductList
+	if err := r.Client.List(ctx, &products, client.InNamespace(obj.GetNamespace())); err != nil {
+		log.FromContext(ctx).Error(err, "listing StripeProducts for a StripeTaxLocation", "location", obj.GetName())
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range products.Items {
+		if products.Items[i].Spec.Location == obj.GetName() {
+			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&products.Items[i])})
+		}
+	}
+	return reqs
+}
+
 // SetupWithManager wires the reconciler. A ServicePricing event requeues
-// the StripeProduct that stands for it.
+// the StripeProducts that stand for it, and a StripeTaxLocation's those
+// taxed at it.
 func (r *StripeProductReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.Client = mgr.GetClient()
 	return ctrl.NewControllerManagedBy(mgr).
@@ -199,10 +259,15 @@ func (r *StripeProductReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				if !ok {
 					return nil
 				}
-				return []reconcile.Request{{NamespacedName: types.NamespacedName{
-					Namespace: sp.Namespace, Name: stripeProductName(sp),
-				}}}
+				var reqs []reconcile.Request
+				for _, location := range productLocations(sp) {
+					reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{
+						Namespace: sp.Namespace, Name: stripeProductNameAt(sp, location),
+					}})
+				}
+				return reqs
 			})).
+		Watches(&stripev1alpha1.StripeTaxLocation{}, handler.EnqueueRequestsFromMapFunc(r.productsAt)).
 		Complete(r)
 }
 
@@ -227,7 +292,8 @@ func desiredProduct(product *stripev1alpha1.StripeProduct, all []billingv1alpha1
 	var members []billingv1alpha1.ServicePricing
 	for i := range all {
 		sp := &all[i]
-		if sp.DeletionTimestamp.IsZero() && stripeProductName(sp) == product.Name {
+		if sp.DeletionTimestamp.IsZero() && slices.Contains(productLocations(sp), product.Spec.Location) &&
+			stripeProductNameAt(sp, product.Spec.Location) == product.Name {
 			members = append(members, *sp)
 		}
 	}
@@ -256,6 +322,9 @@ func desiredProduct(product *stripev1alpha1.StripeProduct, all []billingv1alpha1
 	state.name = newest.Spec.DisplayName
 	if state.name == "" {
 		state.name = newest.Name
+	}
+	if at := product.Spec.Location; at != "" {
+		state.name += " · " + at
 	}
 	state.taxCode = pricingTaxCode(&newest)
 	description := newest.Spec.Description
@@ -312,6 +381,30 @@ func stripeProductName(sp *billingv1alpha1.ServicePricing) string {
 	return boundedName("pricing-"+listPricingName(sp), "")
 }
 
+// productLocations are the Locations a pricing has a Product for: each it's
+// sold at when it's taxed at its facility, or else "", for the one Product
+// taxed at the customer's address.
+func productLocations(sp *billingv1alpha1.ServicePricing) []string {
+	if !sp.Spec.Tax.AtFacility() {
+		return []string{""}
+	}
+	out := make([]string, 0, len(sp.Spec.Locations))
+	for _, l := range sp.Spec.Locations {
+		out = append(out, l.Name)
+	}
+	return out
+}
+
+// stripeProductNameAt is the name of the StripeProduct that stands for a
+// pricing at a Location, or stripeProductName without one.
+func stripeProductNameAt(sp *billingv1alpha1.ServicePricing, location string) string {
+	name := stripeProductName(sp)
+	if location == "" {
+		return name
+	}
+	return boundedName(name+"-at-"+location, "")
+}
+
 // dnsLabel lower-cases s and turns anything a Kubernetes name can't hold
 // into "-".
 func dnsLabel(s string) string {
@@ -355,7 +448,7 @@ func stripeProductID(p *stripev1alpha1.StripeProduct) string {
 }
 
 func equalProductStatus(a, b *stripev1alpha1.StripeProductStatus) bool {
-	if a.ProductID != b.ProductID || a.Name != b.Name || a.TaxCode != b.TaxCode ||
+	if a.ProductID != b.ProductID || a.Name != b.Name || a.TaxCode != b.TaxCode || a.TaxLocationID != b.TaxLocationID ||
 		a.Active != b.Active || a.ObservedGeneration != b.ObservedGeneration ||
 		!slices.Equal(a.Pricings, b.Pricings) || len(a.Conditions) != len(b.Conditions) {
 		return false
