@@ -63,6 +63,7 @@ rules:
   - stripepaymentmethods/status
   - stripeproducts/status
   - stripeproviderconfigs/status
+  - stripetaxlocations/status
   verbs:
   - get
   - patch
@@ -100,6 +101,7 @@ rules:
   - stripe.billing.miloapis.com
   resources:
   - stripeproviderconfigs
+  - stripetaxlocations
   verbs:
   - get
   - list

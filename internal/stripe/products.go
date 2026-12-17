@@ -21,6 +21,10 @@ type ProductDetails struct {
 	// TaxCode is the Product's Stripe tax code, or "" for the account's
 	// default.
 	TaxCode string
+	// TaxLocationID is the Stripe tax location the Product is taxed at, its
+	// performance location, or "" for the customer's address. A Product
+	// keeps the one it has for life, or gets another's: it's never cleared.
+	TaxLocationID string
 	// Description is the Product's description, "" for none. Nil leaves
 	// whatever the Product has.
 	Description *string
@@ -54,7 +58,14 @@ func (c *Client) createProduct(ctx context.Context, d ProductDetails) error {
 		Active:   stripego.Bool(d.Active),
 		Metadata: d.Metadata,
 	}
-	if d.TaxCode != "" {
+	switch {
+	case d.TaxLocationID != "":
+		// Stripe takes the code with the location, not beside it.
+		params.TaxDetails = &stripego.ProductCreateTaxDetailsParams{PerformanceLocation: stripego.String(d.TaxLocationID)}
+		if d.TaxCode != "" {
+			params.TaxDetails.TaxCode = stripego.String(d.TaxCode)
+		}
+	case d.TaxCode != "":
 		params.TaxCode = stripego.String(d.TaxCode)
 	}
 	if d.Description != nil && *d.Description != "" {
@@ -98,6 +109,17 @@ func (c *Client) updateProduct(ctx context.Context, existing *stripego.Product, 
 		changed = true
 	}
 	switch current := productTaxCode(existing); {
+	case d.TaxLocationID != "":
+		if d.TaxLocationID == productTaxLocation(existing) && d.TaxCode == current {
+			break
+		}
+		params.TaxDetails = &stripego.ProductUpdateTaxDetailsParams{PerformanceLocation: stripego.String(d.TaxLocationID)}
+		if d.TaxCode != "" {
+			params.TaxDetails.TaxCode = stripego.String(d.TaxCode)
+		} else {
+			params.TaxDetails.AddUnsetField(stripego.ProductUpdateTaxDetailsParamsUnsetFieldTaxCode)
+		}
+		changed = true
 	case d.TaxCode == "" && current != "":
 		params.UnsetFields = append(params.UnsetFields, stripego.ProductUpdateParamsUnsetFieldTaxCode)
 		changed = true
@@ -130,6 +152,14 @@ func productTaxCode(p *stripego.Product) string {
 		return ""
 	}
 	return p.TaxCode.ID
+}
+
+// productTaxLocation is the ID of a Product's performance location, or "".
+func productTaxLocation(p *stripego.Product) string {
+	if p.TaxDetails == nil {
+		return ""
+	}
+	return p.TaxDetails.PerformanceLocation
 }
 
 func isResourceMissing(err error) bool {

@@ -6,6 +6,7 @@
   - [Why stripe-provider writes the invoices](#why-stripe-provider-writes-the-invoices)
 - [Resources](#resources)
   - [StripeProduct](#stripeproduct)
+  - [StripeTaxLocation](#stripetaxlocation)
   - [StripeInvoice](#stripeinvoice)
 - [Controllers](#controllers)
   - [Product controller](#product-controller)
@@ -43,10 +44,11 @@ Instead of OpenMeter's Stripe app sending that invoice to Stripe, we write
 it, line by line, with a Stripe Product (SKU and tax code), a quantity, a unit
 price, a service period, tax settings, a staff note and our metadata.
 
-stripe-provider gains two resources:
+stripe-provider gains three resources:
 
 - **`StripeProduct`**: one per SKU, keeping a Stripe Product in step with
   the catalog.
+- **`StripeTaxLocation`**: the address charges at one Location are taxed at.
 - **`StripeInvoice`**: an invoice to write to Stripe, as lines. The same
   resource previews an invoice without creating one, or creates a preview
   draft for staff to open in the Stripe dashboard.
@@ -100,7 +102,7 @@ draft until then, so nothing is lost.
 
 ## Resources
 
-Both are in `stripe.billing.miloapis.com/v1alpha1`, next to `StripeCustomer`.
+All are in `stripe.billing.miloapis.com/v1alpha1`, next to `StripeCustomer`.
 
 ### StripeProduct
 
@@ -135,6 +137,46 @@ The Product's ID is ours: `datum_` and a hash of the StripeProduct's
 namespace and name. A create retried after a lost response finds the ID
 taken and updates that Product instead of making another, so no search of
 Stripe is needed.
+
+A `ServicePricing` with `tax.location: Facility` gets one StripeProduct for
+each Location it's sold at, with `spec.location` set
+(`sku-colo-rack-7b01de-at-us-east-1`). Its Stripe Product names the
+Location's tax location, so its lines are taxed at the facility's address.
+It's kept apart from the SKU's own Product, which is taxed at the customer's
+address.
+
+### StripeTaxLocation
+
+The address that charges at one Location are taxed at, when they're taxed
+where the facility is. It has the Location's name, and is in the
+`ServicePricing`s' namespace.
+
+```yaml
+apiVersion: stripe.billing.miloapis.com/v1alpha1
+kind: StripeTaxLocation
+metadata:
+  name: us-east-1             # the Milo Location
+  namespace: milo-system
+spec:
+  address:
+    line1: 1 Example St
+    city: Springfield
+    state: VA
+    postalCode: "22150"
+    country: US
+status:
+  taxLocationId: taxloc_...
+  address: {...}              # the one taxLocationId was made from
+  conditions: [Ready]
+```
+
+Operators write it, with the platform's configuration. The address is
+internal: it goes to Stripe to work out tax and nowhere else. Customers see
+the Location's city in the line's name, never the address.
+
+Stripe can't change or delete a tax location. A new address makes another
+one, and the Location's Products move to it. Invoices already finalized
+keep the tax they had.
 
 ### StripeInvoice
 
@@ -483,7 +525,13 @@ Two reconcilers:
    pricings it stands for and creates or updates the Stripe Product: name,
    `tax_code`, `active` and metadata (`datum_sku`, `datum_stripe_product`,
    `datum_managed_by`). Only fields that differ are sent. A
-   `ServicePricing` event requeues its `StripeProduct`.
+   `ServicePricing` event requeues its `StripeProduct`. One with a
+   `spec.location` also sends `tax_details.performance_location`. Until the
+   Location has a `StripeTaxLocation` that Stripe has, it isn't `Ready`
+   (`WaitingForTaxLocation`), and the Product isn't made or changed.
+
+A third, **StripeTaxLocation → Stripe**, creates the Stripe tax location for
+each address, and requeues the `StripeProduct`s at that Location.
 
 It sets `TaxCodeConflict` when list pricings with one SKU are taxed
 differently. The newest one still decides: pricings are immutable, so a SKU
@@ -849,10 +897,19 @@ don't print metadata.
   without `price_data`; its Product is kept in `datum_product` metadata.
 - `tax.taxable: false` writes Stripe's nontaxable code (`txcd_00000000`)
   instead.
-- Tax location by facility isn't supported. Every line is taxed at the
-  customer's address. Stripe's new tax locations (`tax_details.performance_location`
-  on Products and lines) are for event tickets only, so they don't cover it.
-  See [Open Questions](#open-questions).
+- A line whose pricing has `tax.location: Facility` is taxed at its
+  Location's address. Stripe reads that from the Product's
+  `tax_details.performance_location`, so the line is written with the
+  Product for its `location`. One invoice can have lines taxed at different
+  facilities, and at the customer's address.
+- Such a line is never taxed at the customer's address instead. The invoice
+  waits (`WaitingForProduct`) when the line has no location, when its
+  pricing isn't sold there, when the Location has no address yet, or when
+  the line has a tax code that isn't its Product's, since Stripe takes that
+  only without the Product.
+- Stripe's [tax codes][stripe-tax-codes] say whether each takes a
+  performance location. Services and hardware installation do. Hosting and
+  cloud infrastructure don't.
 
 ### Discounts
 
@@ -873,6 +930,12 @@ Product's price, so it's written without `price_data`, at
 `unit_amount_decimal`, with its Product's tax code (or its own) as
 `tax_code` and its Product in `datum_product` metadata. It can't be
 discounted: the source writes it at its amount after its discount.
+
+Without its Product, a credit for something taxed at its facility would give
+back tax at the customer's address, which was never charged. So it's written
+as nontaxable, with `datum_facility_credit: untaxed` in its metadata, and
+staff give back its tax in Stripe, with a credit note on the invoice that
+charged it.
 
 Stripe takes a negative item on a draft with automatic tax, and calculates
 the draft's tax with status `complete`. How Stripe Tax spreads a credit's
@@ -1067,9 +1130,6 @@ Alerts:
 - **Prorated lines.** Decimal quantities are available once stripe-go is
   on v87. Finance still chooses between "0.43 × $1,000.00" and
   "1 × $430.00" (an open question in the enhancement).
-- **Tax by facility.** Stripe Tax taxes an invoice at the customer's
-  location. A line taxed where its facility is may need its own invoice,
-  with the facility as the shipping address. To confirm with Stripe.
 - **Payment events in openmeter-provider.** It polls Stripe for invoice
   status today. It could read `StripeInvoice` status instead, which would
   remove its own Stripe calls for OpenMeter's invoices.
@@ -1096,4 +1156,5 @@ Alerts:
   [idempotent requests](https://docs.stripe.com/api/idempotent_requests)
 
 [enhancement]: https://github.com/datum-cloud/enhancements/blob/main/enhancements/platform/billing/stripe-invoicing/README.md
+[stripe-tax-codes]: https://docs.stripe.com/tax/tax-codes
 [billing-built]: https://github.com/milo-os/billing/blob/main/docs/enhancements/billing-built-invoices.md

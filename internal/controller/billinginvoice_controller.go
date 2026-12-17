@@ -311,6 +311,7 @@ func stripeInvoiceLines(lines []billingv1alpha1.InvoiceLine, period billingv1alp
 			Key:               billingLineKey(i),
 			Description:       l.Description,
 			ServicePricingRef: stripev1alpha1.ServicePricingRef{Namespace: billingv1alpha1.DefaultServicePricingNamespace, Name: pricing},
+			Location:          l.Location,
 			Quantity:          q,
 			UnitAmount:        unit,
 			Amount:            amount.StringFixed(2),

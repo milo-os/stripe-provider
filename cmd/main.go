@@ -126,6 +126,11 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "name", "StripeProduct")
 		os.Exit(1)
 	}
+	// The addresses charges taxed at their facility are taxed at.
+	if err = (&controller.StripeTaxLocationReconciler{ProviderConfigName: providerConfigName}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "name", "StripeTaxLocation")
+		os.Exit(1)
+	}
 	// Invoice previews from Stripe, with tax: a preview, or a draft for
 	// staff to open in the dashboard.
 	if err = (&controller.StripeInvoiceReconciler{ProviderConfigName: providerConfigName, Customers: customers}).SetupWithManager(mgr); err != nil {

@@ -187,6 +187,14 @@ spec:
                       maxLength: 64
                       minLength: 1
                       type: string
+                    location:
+                      description: |-
+                        Location is the Milo Location the line's service is supplied at, when
+                        it's at one. It's kept in the line's metadata. A line whose pricing is
+                        taxed at its facility needs one: it's written with the Product for
+                        that Location, and taxed at its address.
+                      maxLength: 63
+                      type: string
                     metadata:
                       additionalProperties:
                         type: string
