@@ -794,6 +794,14 @@ The controller doesn't start where billing's `InvoiceDraft` isn't served.
 Reconciles `StripeInvoice`s with `purpose: Preview` or `PreviewDraft`. See
 [Previews](#previews).
 
+Two controllers make them for billing's own invoices. One previews each
+separate invoice staff are preparing, onto its `InvoiceDraft`. The other
+completes `InvoiceRequest`s billing has built: billing writes the invoice's
+lines to `status.invoiceLines`, and this adds each line's tax, the totals and,
+with `spec.draft`, a link to a draft in the dashboard. One Stripe can't answer
+within a minute, such as for an account with no Stripe customer, is completed
+before tax, and says why.
+
 ### Webhooks
 
 The webhook server today handles `setup_intent.*`, and `invoice.sent` for
