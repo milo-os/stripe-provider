@@ -486,7 +486,8 @@ known to be zero.
 it, the newest 100, oldest first: `id`, `type` (Stripe's own word, such as
 `adjustment`, `applied_to_invoice`, `credit_note`, `invoice_overpaid` or
 `invoice_too_small`), `amount` (signed the same way), `time`,
-`description` and `invoice`, the Stripe invoice it belongs to. The consumer
+`description`, `invoice`, the Stripe invoice it belongs to, and `creditNote`,
+the credit note it came from. The consumer
 decides which are entries in a ledger and which an invoice already counts.
 `accountCredit` marks the changes this provider made to put
 [account credit](#account-credit) on the balance for an invoice, or take it

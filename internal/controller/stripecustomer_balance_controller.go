@@ -90,7 +90,7 @@ func (r *StripeCustomerBalanceReconciler) Reconcile(ctx context.Context, req rec
 	for _, t := range balance.Transactions {
 		sc.Status.BalanceTransactions = append(sc.Status.BalanceTransactions, stripev1alpha1.StripeCustomerBalanceTransaction{
 			ID: t.ID, Type: t.Type, Amount: majorUnits(t.Amount), Time: metav1.NewTime(t.Time),
-			Description: t.Description, Invoice: t.InvoiceID, AccountCredit: t.AccountCredit,
+			Description: t.Description, Invoice: t.InvoiceID, CreditNote: t.CreditNoteID, AccountCredit: t.AccountCredit,
 		})
 	}
 	if !apiequality.Semantic.DeepEqual(base.Status, sc.Status) {
