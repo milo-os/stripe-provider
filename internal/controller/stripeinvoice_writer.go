@@ -28,6 +28,13 @@ const (
 	// read from Stripe again, so a missed event only delays its state.
 	invoiceRefreshInterval = 6 * time.Hour
 
+	// paymentSettleInterval is how often an invoice that was just paid is
+	// read again while another of its payments is pending, for
+	// paymentSettleWindow. When two payments cover an invoice, Stripe says
+	// it's paid a few seconds before it settles the second.
+	paymentSettleInterval = time.Minute
+	paymentSettleWindow   = 10 * time.Minute
+
 	// StripeInvoiceRefreshAnnotation is touched by the webhook on each of an
 	// invoice's Stripe events, to have it read again at once.
 	StripeInvoiceRefreshAnnotation = "stripe.billing.miloapis.com/refresh"
@@ -163,7 +170,7 @@ func (r *StripeInvoiceReconciler) syncInvoice(ctx context.Context, inv *stripev1
 // refreshInvoice reads the invoice's state from Stripe, so a change made
 // there (finalized, paid, voided, or a draft deleted) reaches status, and
 // keeps reading it every few hours until it's settled: paid or void, with
-// no refund or dispute still undecided.
+// no payment, refund or dispute still undecided.
 func (r *StripeInvoiceReconciler) refreshInvoice(ctx context.Context, inv *stripev1alpha1.StripeInvoice, stripe stripeInvoicer) (ctrl.Result, error) {
 	if inv.Status.State == stripev1alpha1.StripeInvoiceStateDeleted {
 		return ctrl.Result{}, r.settleCredit(ctx, inv, stripe, nil)
@@ -204,15 +211,21 @@ func (r *StripeInvoiceReconciler) refreshInvoice(ctx context.Context, inv *strip
 		if !unsettled(&inv.Status) {
 			return ctrl.Result{}, nil
 		}
+		if paid := inv.Status.PaidAt; paid != nil && paymentPending(&inv.Status) && r.now().Sub(paid.Time) < paymentSettleWindow {
+			return ctrl.Result{RequeueAfter: paymentSettleInterval}, nil
+		}
 	}
 	return ctrl.Result{RequeueAfter: invoiceRefreshInterval}, nil
 }
 
 // unsettled reports whether a paid or void invoice still has something
-// Stripe has yet to decide: a refund on its way, or a dispute or inquiry
-// that isn't closed. It's read every few hours until they are, so a missed
-// event doesn't leave a dispute open for good.
+// Stripe has yet to decide: a payment or a refund on its way, or a dispute or
+// inquiry that isn't closed. It's read every few hours until they are, so a
+// missed event doesn't leave a dispute open for good.
 func unsettled(s *stripev1alpha1.StripeInvoiceStatus) bool {
+	if paymentPending(s) {
+		return true
+	}
 	for _, r := range s.Refunds {
 		if r.Status == stripev1alpha1.StripeInvoiceRefundStatusPending {
 			return true
@@ -220,6 +233,16 @@ func unsettled(s *stripev1alpha1.StripeInvoiceStatus) bool {
 	}
 	for _, d := range s.Disputes {
 		if d.ClosedAt == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// paymentPending reports whether one of the invoice's payments is pending.
+func paymentPending(s *stripev1alpha1.StripeInvoiceStatus) bool {
+	for _, p := range s.Payments {
+		if p.Status == stripev1alpha1.StripeInvoicePaymentStatusPending {
 			return true
 		}
 	}

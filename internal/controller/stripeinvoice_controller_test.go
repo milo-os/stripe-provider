@@ -1324,6 +1324,43 @@ var _ = Describe("StripeInvoice", func() {
 			Expect(get(draft).Status.Lines[0].TaxCode).To(BeEmpty())
 		})
 
+		It("reads a paid invoice again until its other payments settle", func() {
+			readyCustomer("two-payments")
+			readyProduct("rack-p6")
+			inv := realInvoice("overpaid", "two-payments", "rack-p6")
+			inv.Spec.Finalize = true
+			Expect(k8sClient.Create(ctx, inv)).To(Succeed())
+			_, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+
+			// Two payments went through together, for more than was owed.
+			// Stripe says the invoice is paid before it settles the second.
+			paid := time.Date(2027, 1, 5, 0, 0, 0, 0, time.UTC)
+			stripe.stored.Status, stripe.stored.PaidAt = "paid", paid
+			stripe.stored.Payments = []stripeinternal.PaymentResult{
+				{ID: "inpay_first", Status: stripev1alpha1.StripeInvoicePaymentStatusSucceeded, Amount: 20000, Time: paid},
+				{ID: "inpay_second", Status: stripev1alpha1.StripeInvoicePaymentStatusPending, Amount: 30000, Time: paid},
+			}
+			now = paid.Add(10 * time.Second)
+			res, err := reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(paymentSettleInterval))
+
+			// One that takes longer, such as a bank debit, is read less often.
+			now = paid.Add(time.Hour)
+			res, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(invoiceRefreshInterval))
+
+			stripe.stored.Payments[1].Status, stripe.stored.Payments[1].Amount = stripev1alpha1.StripeInvoicePaymentStatusSucceeded, 24573
+			res, err = reconcileInvoice(inv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(BeZero())
+			got := get(inv)
+			Expect(got.Status.Payments[1].Status).To(Equal(stripev1alpha1.StripeInvoicePaymentStatusSucceeded))
+			Expect(got.Status.Payments[1].Amount).To(Equal("245.73"), "without what went on the customer's balance")
+		})
+
 		It("records credit notes, refunds and disputes, and a payment's reference", func() {
 			readyCustomer("ingen")
 			readyProduct("rack-p5")

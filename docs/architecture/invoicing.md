@@ -843,11 +843,14 @@ the event's balance isn't the one in status. The same event follows every
 update the BillingAccount controller makes to the customer's details;
 those carry the balance status already has, and are left alone.
 
-A paid or void invoice is otherwise never read again. One with a refund
-still pending, or a dispute or inquiry that isn't closed, is read every
+A paid or void invoice is otherwise never read again. One with a payment or
+refund still pending, or a dispute or inquiry that isn't closed, is read every
 six hours until they're decided, so a missed event doesn't leave a dispute
-open for good. A refund or dispute that starts on a settled invoice and
-whose first event is missed isn't seen until the next restart.
+open for good. A pending payment is read every minute for the first ten
+minutes after the invoice was paid: when two payments cover an invoice, Stripe
+says it's paid a few seconds before it settles the second. A refund or dispute
+that starts on a settled invoice and whose first event is missed isn't seen
+until the next restart.
 
 ## The Invoice Lifecycle
 
