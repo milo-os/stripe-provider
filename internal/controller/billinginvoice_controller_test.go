@@ -182,7 +182,7 @@ func billingInvoiceWorld(t *testing.T, objs ...client.Object) client.Client {
 	}
 	return fake.NewClientBuilder().WithScheme(scheme).
 		WithObjects(append(objs, cfg)...).
-		WithStatusSubresource(&billingv1alpha1.Invoice{}, &billingv1alpha1.InvoiceDraft{}, &stripev1alpha1.StripeInvoice{}).
+		WithStatusSubresource(&billingv1alpha1.Invoice{}, &billingv1alpha1.InvoiceDraft{}, &billingv1alpha1.InvoiceRequest{}, &stripev1alpha1.StripeInvoice{}).
 		Build()
 }
 

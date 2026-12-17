@@ -24,6 +24,7 @@ rules:
   resources:
   - billingaccounts
   - invoicedrafts
+  - invoicerequests
   - invoices
   - paymentmethodclasses
   - paymentmethods
@@ -37,6 +38,7 @@ rules:
   - billing.miloapis.com
   resources:
   - invoicedrafts/status
+  - invoicerequests/status
   - invoices/status
   - paymentmethods/status
   - paymentmethodsetuplinks/status
