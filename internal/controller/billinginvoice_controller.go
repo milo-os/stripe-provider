@@ -79,7 +79,9 @@ type BillingInvoiceReconciler struct {
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=invoices,verbs=get;list;watch
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=invoices/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=billing.miloapis.com,resources=paymentmethods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripeinvoices,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripepaymentmethods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=stripe.billing.miloapis.com,resources=stripeproviderconfigs,verbs=get;list;watch
 
 // Reconcile writes one billing Invoice to Stripe.
@@ -159,6 +161,11 @@ func (r *BillingInvoiceReconciler) project(ctx context.Context, inv *billingv1al
 	base := inv.DeepCopy()
 	now := r.now()
 	requeue := projectBillingInvoice(inv, si, now)
+	paymentMethods, err := r.paymentMethodNames(ctx, inv, si)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	projectInvoiceDetail(inv, si, paymentMethods)
 	if !equality.Semantic.DeepEqual(base.Status, inv.Status) {
 		// Only if the status is as it was read: from an older copy, a change
 		// already recorded would be recorded again.

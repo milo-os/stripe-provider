@@ -738,6 +738,7 @@ func TestCustomerBalance(t *testing.T) {
 		"/v1/customers/cus_1": `{"id":"cus_1","object":"customer","balance":-12500,"currency":"usd"}`,
 		// Every type Stripe has, newest first.
 		"/v1/customers/cus_1/balance_transactions": listOf(
+			txn("cbtxn_13", "adjustment", -4000, 1796001300, `,"invoice":null,"description":"Account credit for invoice acme","metadata":{"datum_credit_for":"uid-1"}`),
 			txn("cbtxn_12", "checkout_session_subscription_payment_canceled", 100, 1796001200, `,"invoice":null`),
 			txn("cbtxn_11", "checkout_session_subscription_payment", -100, 1796001100, `,"invoice":null`),
 			txn("cbtxn_10", "unspent_receiver_credit", -700, 1796001000, `,"invoice":null`),
@@ -772,6 +773,7 @@ func TestCustomerBalance(t *testing.T) {
 		{ID: "cbtxn_10", Type: "unspent_receiver_credit", Amount: -700, Time: unix(1796001000)},
 		{ID: "cbtxn_11", Type: "checkout_session_subscription_payment", Amount: -100, Time: unix(1796001100)},
 		{ID: "cbtxn_12", Type: "checkout_session_subscription_payment_canceled", Amount: 100, Time: unix(1796001200)},
+		{ID: "cbtxn_13", Type: "adjustment", Amount: -4000, Time: unix(1796001300), Description: "Account credit for invoice acme", AccountCredit: true},
 	}
 	if !reflect.DeepEqual(got.Transactions, want) {
 		t.Errorf("transactions = %+v, want %+v", got.Transactions, want)

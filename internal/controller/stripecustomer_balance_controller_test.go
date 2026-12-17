@@ -106,13 +106,17 @@ var _ = Describe("StripeCustomer balance", func() {
 		stripe.balance.Balance = 0
 		stripe.balance.Transactions = append(stripe.balance.Transactions, stripeinternal.BalanceTransactionResult{
 			ID: "cbtxn_4", Type: "applied_to_invoice", Amount: 12500, Time: at.Add(30 * 24 * time.Hour), InvoiceID: "in_6",
+		}, stripeinternal.BalanceTransactionResult{
+			ID: "cbtxn_5", Type: "adjustment", Amount: -4000, Time: at.Add(31 * 24 * time.Hour), AccountCredit: true,
 		})
 		_, err = reconcileBalance(sc)
 		Expect(err).NotTo(HaveOccurred())
 		got = get(sc)
 		Expect(got.Status.Balance).To(Equal("0.00"), "read, and nothing owed either way")
-		Expect(got.Status.BalanceTransactions).To(HaveLen(4))
+		Expect(got.Status.BalanceTransactions).To(HaveLen(5))
 		Expect(got.Status.BalanceTransactions[3].Amount).To(Equal("125.00"))
+		Expect(got.Status.BalanceTransactions[3].AccountCredit).To(BeFalse())
+		Expect(got.Status.BalanceTransactions[4].AccountCredit).To(BeTrue(), "account credit for an invoice")
 
 		// Unchanged in Stripe: nothing is written.
 		version := got.ResourceVersion
