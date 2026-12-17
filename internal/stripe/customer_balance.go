@@ -41,6 +41,9 @@ type BalanceTransactionResult struct {
 	Description string
 	// InvoiceID is the invoice the change belongs to, "" for none.
 	InvoiceID string
+	// CreditNoteID is the credit note that was credited to the balance, ""
+	// for none.
+	CreditNoteID string
 	// AccountCredit says it gave account credit for an invoice to use, or
 	// took it back (see SetInvoiceCredit).
 	AccountCredit bool
@@ -73,6 +76,9 @@ func (c *Client) CustomerBalance(ctx context.Context, customerID string) (*Custo
 		}
 		if txn.Invoice != nil {
 			t.InvoiceID = txn.Invoice.ID
+		}
+		if txn.CreditNote != nil {
+			t.CreditNoteID = txn.CreditNote.ID
 		}
 		res.Transactions = append(res.Transactions, t)
 		// Only the first page: the newest.

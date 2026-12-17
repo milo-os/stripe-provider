@@ -113,6 +113,12 @@ spec:
                         Amount is the change, as a signed decimal string: negative for
                         credit given to the customer, positive for a debit.
                       type: string
+                    creditNote:
+                      description: |-
+                        CreditNote is the Stripe credit note that was credited to the balance,
+                        on a "credit_note" change. It's on its invoice too, when the invoice
+                        has a StripeInvoice.
+                      type: string
                     description:
                       description: Description is the note staff or Stripe gave the
                         change.

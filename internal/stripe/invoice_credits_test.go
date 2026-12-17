@@ -765,7 +765,7 @@ func TestCustomerBalance(t *testing.T) {
 		{ID: "cbtxn_02", Type: "migration", Amount: -400, Time: unix(1796000200)},
 		{ID: "cbtxn_03", Type: "adjustment", Amount: -10000, Time: unix(1796000300), Description: "Goodwill credit for the March outage"},
 		{ID: "cbtxn_04", Type: "applied_to_invoice", Amount: 2000, Time: unix(1796000400), InvoiceID: "in_3"},
-		{ID: "cbtxn_05", Type: "credit_note", Amount: -5000, Time: unix(1796000500), InvoiceID: "in_2"},
+		{ID: "cbtxn_05", Type: "credit_note", Amount: -5000, Time: unix(1796000500), InvoiceID: "in_2", CreditNoteID: "cn_2"},
 		{ID: "cbtxn_06", Type: "invoice_overpaid", Amount: -1500, Time: unix(1796000600), InvoiceID: "in_3"},
 		{ID: "cbtxn_07", Type: "invoice_too_small", Amount: 23, Time: unix(1796000700), InvoiceID: "in_4"},
 		{ID: "cbtxn_08", Type: "invoice_too_large", Amount: -300, Time: unix(1796000800), InvoiceID: "in_5"},

@@ -128,6 +128,13 @@ type StripeCustomerBalanceTransaction struct {
 	// +kubebuilder:validation:Optional
 	Invoice string `json:"invoice,omitempty"`
 
+	// CreditNote is the Stripe credit note that was credited to the balance,
+	// on a "credit_note" change. It's on its invoice too, when the invoice
+	// has a StripeInvoice.
+	//
+	// +kubebuilder:validation:Optional
+	CreditNote string `json:"creditNote,omitempty"`
+
 	// AccountCredit is true for a change stripe-provider made to put account
 	// credit on the balance for an invoice to use, or to take it back. It's
 	// counted in that invoice's creditsApplied.
