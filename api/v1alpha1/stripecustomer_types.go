@@ -127,6 +127,13 @@ type StripeCustomerBalanceTransaction struct {
 	//
 	// +kubebuilder:validation:Optional
 	Invoice string `json:"invoice,omitempty"`
+
+	// AccountCredit is true for a change stripe-provider made to put account
+	// credit on the balance for an invoice to use, or to take it back. It's
+	// counted in that invoice's creditsApplied.
+	//
+	// +kubebuilder:validation:Optional
+	AccountCredit bool `json:"accountCredit,omitempty"`
 }
 
 // StripeCustomer is the Schema for the stripecustomers API.

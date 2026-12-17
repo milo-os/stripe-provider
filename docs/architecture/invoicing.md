@@ -488,6 +488,10 @@ it, the newest 100, oldest first: `id`, `type` (Stripe's own word, such as
 `invoice_too_small`), `amount` (signed the same way), `time`,
 `description` and `invoice`, the Stripe invoice it belongs to. The consumer
 decides which are entries in a ledger and which an invoice already counts.
+`accountCredit` marks the changes this provider made to put
+[account credit](#account-credit) on the balance for an invoice, or take it
+back: Stripe calls them `adjustment`, as it does a change staff made, but the
+invoice's `creditsApplied` already counts them.
 
 A small reconciler of its own reads them: when the customer's ID is first
 published, when Stripe's `customer.updated` event carries a balance that
@@ -699,6 +703,24 @@ invoice also shows, with its unpaid balance still due), total, amounts paid
 and due, due date, paid date, number and hosted invoice link. `Ready` is
 True once it's in Stripe, and otherwise carries the `StripeInvoice`'s
 reason, such as `WaitingForProduct`.
+
+Once it's finalized, its detail is copied too. Billing's
+[account ledger](https://github.com/milo-os/billing/blob/main/docs/enhancements/invoice-detail-and-ledger.md)
+is worked out from it:
+
+| `Invoice.status` | From the `StripeInvoice` |
+|---|---|
+| `issuedAt` | `status.finalizedAt` |
+| `voidedAt`, `voidReason` | `voidedAt` and `Voided`, or `markedUncollectibleAt` and `Uncollectible`. Only while the phase is `Void`. |
+| `subtotal`, `discount`, `tax` | The same in status |
+| `startingBalance` | `status.startingBalance`, or `status.balanceBeforeCredit` when the invoice was given account credit: that's in `creditsApplied`. Unset when zero. |
+| `taxes` | `status.taxes`, with Stripe's `taxabilityReason` as one of billing's reasons. One billing doesn't have is `Unknown`. |
+| `payments` | `status.payments`. A payment made with one of the account's `PaymentMethod`s names it. |
+| `creditNotes`, `refunds`, `disputes` | The same in status |
+| `lines` | `spec.lines`, in order, with Stripe's amounts. The amount is after the line's discount. `source` is the `Invoice` line's: `Fee` for a service, `Usage` or `Staff`; a credit has none. |
+
+A value billing's schema would refuse is left off, so it can't stop the
+phase and amounts being written.
 
 What happens to these invoices goes on the organization's activity timeline,
 as openmeter-provider does for the invoices it projects: `InvoiceIssued`,

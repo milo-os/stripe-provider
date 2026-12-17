@@ -41,6 +41,9 @@ type BalanceTransactionResult struct {
 	Description string
 	// InvoiceID is the invoice the change belongs to, "" for none.
 	InvoiceID string
+	// AccountCredit says it gave account credit for an invoice to use, or
+	// took it back (see SetInvoiceCredit).
+	AccountCredit bool
 }
 
 // ErrCustomerDeleted is returned by CustomerBalance for a customer someone
@@ -66,7 +69,7 @@ func (c *Client) CustomerBalance(ctx context.Context, customerID string) (*Custo
 		}
 		t := BalanceTransactionResult{
 			ID: txn.ID, Type: string(txn.Type), Amount: txn.Amount, Time: unixTime(txn.Created),
-			Description: txn.Description,
+			Description: txn.Description, AccountCredit: txn.Metadata[MetadataCreditFor] != "",
 		}
 		if txn.Invoice != nil {
 			t.InvoiceID = txn.Invoice.ID

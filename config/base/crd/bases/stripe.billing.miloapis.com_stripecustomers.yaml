@@ -102,6 +102,12 @@ spec:
                     StripeCustomerBalanceTransaction is one change to a Stripe customer's
                     balance.
                   properties:
+                    accountCredit:
+                      description: |-
+                        AccountCredit is true for a change stripe-provider made to put account
+                        credit on the balance for an invoice to use, or to take it back. It's
+                        counted in that invoice's creditsApplied.
+                      type: boolean
                     amount:
                       description: |-
                         Amount is the change, as a signed decimal string: negative for
