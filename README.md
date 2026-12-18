@@ -75,7 +75,8 @@ settings on every line. See
   activity timeline each time Stripe emails an invoice. `invoice.finalized`,
   `invoice.paid`, `invoice.payment_failed`, `invoice.payment_succeeded`,
   `invoice.voided`, `invoice.marked_uncollectible`, `invoice.deleted` and
-  `invoice.updated` have a real invoice's `StripeInvoice` read again. So do
+  `invoice.updated` have a real invoice's `StripeInvoice` read again, and
+  the invoices of the customer it belongs to. So do
   `credit_note.created`, `credit_note.updated`, `credit_note.voided`,
   `charge.refunded`, `charge.refund.updated`, `refund.created`,
   `refund.updated`, `refund.failed`, `charge.dispute.created`,
@@ -87,6 +88,14 @@ settings on every line. See
 - **StripeCustomer balance controller** — publishes each Stripe customer's
   balance and the changes to it on `StripeCustomer.status`, for the account
   ledger.
+- **Stripe-made invoice controller** — keeps an `Invoice` in step with each
+  of an account's Stripe invoices billing didn't build: those staff create
+  in Stripe, and, with `--keep-openmeter-invoices`, those OpenMeter issued.
+  Its status, amounts, due date, number and link follow Stripe, a new one
+  in Stripe gets an `Invoice`, and changes go on the activity timeline. Billing's own invoices are left to
+  the billing invoice controller. It reads each customer's invoices every
+  ten minutes, and at once when an `invoice.*` event arrives. See
+  [`docs/architecture/invoicing.md`](docs/architecture/invoicing.md#invoices-made-in-stripe).
 
 ## Develop
 

@@ -222,6 +222,11 @@ func (wh *Webhook) dispatch(ctx context.Context, event *stripego.Event) Response
 			log.Error(err, "refreshing StripeInvoice", "id", event.ID, "type", event.Type)
 			return InternalServerErrorResponse()
 		}
+		// And for an invoice made in Stripe, its customer's invoices.
+		if err := wh.refreshCustomerInvoices(ctx, event); err != nil {
+			log.Error(err, "refreshing a customer's invoices", "id", event.ID, "type", event.Type)
+			return InternalServerErrorResponse()
+		}
 		return OkResponse()
 	case "credit_note.created", "credit_note.updated", "credit_note.voided":
 		if err := wh.refreshCreditNoteInvoice(ctx, event); err != nil {

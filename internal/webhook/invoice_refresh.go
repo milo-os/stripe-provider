@@ -47,3 +47,34 @@ func (wh *Webhook) refreshStripeInvoice(ctx context.Context, event *stripego.Eve
 	}
 	return wh.stampRefresh(ctx, &si, controller.StripeInvoiceRefreshAnnotation, event.ID)
 }
+
+// refreshCustomerInvoices has the invoices of the customer an invoice
+// belongs to read from Stripe again, by stamping the event's id on the
+// customer's StripeCustomer, so a change to an invoice made in Stripe shows
+// in Milo without waiting for the next pass (see
+// controller.StripeMadeInvoiceReconciler). Which invoices that covers is
+// the controller's to decide; preview drafts never count.
+func (wh *Webhook) refreshCustomerInvoices(ctx context.Context, event *stripego.Event) error {
+	inv, err := decodeInvoice(event)
+	if err != nil {
+		return err
+	}
+	customerID := inv.customerID()
+	if customerID == "" || inv.Metadata[stripeinternal.MetadataPurpose] == string(stripev1alpha1.StripeInvoicePurposePreviewDraft) {
+		return nil
+	}
+	var list stripev1alpha1.StripeCustomerList
+	if err := wh.Client.List(ctx, &list); err != nil {
+		return fmt.Errorf("listing StripeCustomers: %w", err)
+	}
+	for i := range list.Items {
+		sc := &list.Items[i]
+		if sc.Status.StripeCustomerID != customerID {
+			continue
+		}
+		if err := wh.stampRefresh(ctx, sc, controller.StripeCustomerInvoicesRefreshAnnotation, event.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -12,6 +12,7 @@ import (
 	"github.com/shopspring/decimal"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -41,17 +42,22 @@ type invoiceEvent struct {
 	eventType string
 	message   string
 	detail    map[string]string
+	// staffOnly events are recorded without the organization's scope
+	// annotations, so they only reach the platform timeline.
+	staffOnly bool
 }
 
 // recordInvoiceEvents records events on inv, on its organization's
-// timeline. A nil recorder records nothing.
+// timeline unless they're staff-only. A nil recorder records nothing.
 func recordInvoiceEvents(recorder record.EventRecorder, inv *billingv1alpha1.Invoice, events ...invoiceEvent) {
 	if recorder == nil {
 		return
 	}
 	for _, e := range events {
 		annotations := map[string]string{}
-		maps.Copy(annotations, billingv1alpha1.OrganizationScopeAnnotations(inv.Namespace))
+		if !e.staffOnly {
+			maps.Copy(annotations, billingv1alpha1.OrganizationScopeAnnotations(inv.Namespace))
+		}
 		maps.Copy(annotations, e.detail)
 		recorder.AnnotatedEventf(inv, annotations, e.eventType, e.reason, "%s", e.message)
 	}
@@ -203,9 +209,22 @@ func (r *BillingInvoiceReconciler) reportPaymentAttempt(ctx context.Context, inv
 // invoice, nil when it didn't fail, and whether the attempt is decided: a
 // bank debit takes days to clear.
 func paymentAttemptEvent(inv *billingv1alpha1.Invoice, si *stripev1alpha1.StripeInvoice) (*invoiceEvent, bool) {
+	return latestPaymentAttemptEvent(inv, si.Status.Payments, si.Status.PaymentAttempts, si.Status.NextPaymentAttempt, inv.Status.AmountDue)
+}
+
+// latestPaymentAttemptEvent is paymentAttemptEvent for an invoice with
+// payments, Stripe's count of attempts to charge it, when it tries next, and
+// amountDue still to pay.
+func latestPaymentAttemptEvent(
+	inv *billingv1alpha1.Invoice,
+	payments []stripev1alpha1.StripeInvoicePayment,
+	attempts int64,
+	nextAttempt *metav1.Time,
+	amountDue string,
+) (*invoiceEvent, bool) {
 	var latest *stripev1alpha1.StripeInvoicePayment
-	for i := range si.Status.Payments {
-		if p := &si.Status.Payments[i]; latest == nil || !p.Time.Before(&latest.Time) {
+	for i := range payments {
+		if p := &payments[i]; latest == nil || !p.Time.Before(&latest.Time) {
 			latest = p
 		}
 	}
@@ -220,8 +239,8 @@ func paymentAttemptEvent(inv *billingv1alpha1.Invoice, si *stripev1alpha1.Stripe
 			return &invoiceEvent{
 				reason:    billingv1alpha1.EventReasonInvoicePaymentActionRequired,
 				eventType: corev1.EventTypeWarning,
-				message:   fmt.Sprintf("Payment attempt %d needs the card holder to confirm it.", si.Status.PaymentAttempts),
-				detail:    invoiceEventDetail(inv, billingv1alpha1.EventAnnotationAmount, inv.Status.AmountDue),
+				message:   fmt.Sprintf("Payment attempt %d needs the card holder to confirm it.", attempts),
+				detail:    invoiceEventDetail(inv, billingv1alpha1.EventAnnotationAmount, amountDue),
 			}, true
 		case stripev1alpha1.StripeInvoicePaymentStatusFailed:
 			if latest.FailureReason != "" {
@@ -233,15 +252,15 @@ func paymentAttemptEvent(inv *billingv1alpha1.Invoice, si *stripev1alpha1.Stripe
 		}
 	}
 	next := ""
-	if t := si.Status.NextPaymentAttempt; t != nil {
-		next = billingv1alpha1.EventTime(t.Time)
+	if nextAttempt != nil {
+		next = billingv1alpha1.EventTime(nextAttempt.Time)
 	}
 	return &invoiceEvent{
 		reason:    billingv1alpha1.EventReasonInvoicePaymentFailed,
 		eventType: corev1.EventTypeWarning,
-		message:   fmt.Sprintf("Payment attempt %d failed.", si.Status.PaymentAttempts),
+		message:   fmt.Sprintf("Payment attempt %d failed.", attempts),
 		detail: invoiceEventDetail(inv,
-			billingv1alpha1.EventAnnotationAmount, inv.Status.AmountDue,
+			billingv1alpha1.EventAnnotationAmount, amountDue,
 			billingv1alpha1.EventAnnotationDeclineReason, reason,
 			billingv1alpha1.EventAnnotationNextAttempt, next),
 	}, true

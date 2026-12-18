@@ -25,7 +25,6 @@ rules:
   - billingaccounts
   - invoicedrafts
   - invoicerequests
-  - invoices
   - paymentmethodclasses
   - paymentmethods
   - paymentmethodsetuplinks
@@ -46,6 +45,16 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - billing.miloapis.com
+  resources:
+  - invoices
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - watch
 - apiGroups:
   - stripe.billing.miloapis.com
   resources:
