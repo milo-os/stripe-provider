@@ -13,6 +13,7 @@
   - [Invoice controller](#invoice-controller)
   - [Invoice numbers](#invoice-numbers)
   - [Billing's invoices](#billings-invoices)
+  - [Invoices made in Stripe](#invoices-made-in-stripe)
   - [Preview controller](#preview-controller)
   - [Webhooks](#webhooks)
 - [The Invoice Lifecycle](#the-invoice-lifecycle)
@@ -75,6 +76,7 @@ invoices](#billings-invoices).
 | Rating, fee schedules, invoice assembly | OpenMeter | OpenMeter | Unchanged |
 | Turning OpenMeter invoices into lines | openmeter-provider | OpenMeter's Stripe app | OpenMeter's Custom Invoicing app, and `StripeInvoice` |
 | `Invoice` projection for the portals | openmeter-provider | Reads OpenMeter and Stripe | Unchanged |
+| `Invoice`s for invoices made in Stripe, and OpenMeter's issued ones | stripe-provider | openmeter-provider | Read from Stripe; see [Invoices made in Stripe](#invoices-made-in-stripe) |
 | Tax codes, SKUs, charges staff add | billing | SKU only | `ServicePricing` tax settings, and a charge resource |
 
 ### Why stripe-provider writes the invoices
@@ -767,9 +769,100 @@ finalized. One written off as uncollectible keeps its credit.
 Another invoice finalized for the customer in the moment between steps 3 and 4
 would take the credit. What's reported is what this one used.
 
-openmeter-provider doesn't project these Stripe invoices as invoices made
-in Stripe: it skips the Stripe invoice of every `StripeInvoice` whose source
-is `Billing`.
+Neither openmeter-provider nor the [Stripe-made invoice
+controller](#invoices-made-in-stripe) takes these Stripe invoices for
+invoices made in Stripe: both skip the Stripe invoice of every
+`StripeInvoice` whose source is `Billing`.
+
+### Invoices made in Stripe
+
+Some of an account's Stripe invoices weren't built by billing: invoices
+staff create in Stripe by hand (a one-off charge, or the replacement for an
+invoice voided there), and invoices OpenMeter issued before billing built
+them all. The Stripe-made invoice controller keeps an `Invoice` in step with
+each, so they show in the portals, in Patch and in `datumctl billing
+invoices`, and count towards the account's standing. openmeter-provider did
+this until it stopped invoicing; this is the same behaviour, with the same
+names and annotations, so the `Invoice`s it made carry on being updated
+rather than made again.
+
+It reconciles each `StripeCustomer` and lists its Stripe customer's
+invoices: when the customer's ID is first published, when the webhook
+stamps the `stripe.billing.miloapis.com/invoices-refresh` annotation (any
+`invoice.*` event the webhook handles for the customer, other than a
+preview draft's), and every ten minutes. A `StripeCustomer` the account
+doesn't control, or one whose account is being deleted, is left alone.
+
+Which `Invoice`, if any, a Stripe invoice has:
+
+| Stripe invoice | `Invoice` |
+|---|---|
+| Written for an invoice billing built: the `status.invoiceId` of a `StripeInvoice` whose source is `Billing` | Billing's own. Left to the [billing invoice controller](#billings-invoices). |
+| Named by an `Invoice` openmeter-provider made for one of OpenMeter's invoices (`openmeter.miloapis.com/invoiceId`, with the Stripe invoice's ID in `openmeter.miloapis.com/stripeInvoiceId`) | That one, kept in step with `--keep-openmeter-invoices`, and otherwise left to openmeter-provider |
+| Carries `om_invoice_id` of an OpenMeter invoice no such `Invoice` names a Stripe invoice for yet | None: OpenMeter is still issuing it |
+| A draft | None until it's finalized |
+| Anything else | One made in Stripe |
+
+A revision staff make of OpenMeter's or billing's invoice is another Stripe
+invoice, with the original's metadata copied, so it gets its own `Invoice`.
+While the `StripeInvoice`s can't be listed, no new `Invoice` is made, since
+it might be billing's; the ones already made are still kept.
+
+An invoice made in Stripe gets an `Invoice` named
+`<account>-<YYYY>-<MM>-<hash>`: the month its period starts (its creation,
+for one without a period) and the first ten hex characters of the SHA-256
+of its Stripe ID. It's owned by the `BillingAccount`, not as controller, so
+the account can be deleted while it has invoices. Its period is Stripe's,
+with the end made inclusive. Its status is Stripe's:
+
+| `Invoice.status` | From the Stripe invoice |
+|---|---|
+| `phase` | `open` is `Open`, or `PastDue` once its due date has passed; `paid` is `Paid`; `void` and `uncollectible` are `Void` |
+| `total`, `currencyCode` | Its total and currency |
+| `amountPaid`, `amountDue` | `amount_paid`, and `amount_remaining`: `0` for a paid or void invoice, the unpaid balance for one written off |
+| `dueDate`, `paidAt`, `number` | The same in Stripe |
+| `documentUri` | The hosted invoice page, read again every week: Stripe only promises a link works for ten days |
+
+`Ready` is True with the phase as its reason, or False with
+`CurrencyMismatch` when the invoice isn't in the account's currency, or
+`NotFoundInStripe` (phase left as it was) once the Stripe invoice is no
+longer listed for the customer.
+
+With `--keep-openmeter-invoices`, for an `Invoice` OpenMeter's invoice has, the phase, amounts paid and due,
+due date (unless void), number and link come from its Stripe invoice the
+same way. Its total and currency stay OpenMeter's, its paid date is kept
+once set, and `Ready` is rewritten only when its reason isn't already the
+phase.
+
+The Stripe invoice's ID and number go in the `openmeter.miloapis.com/stripeInvoiceId`
+and `openmeter.miloapis.com/stripeInvoiceNumber` annotations, and when the
+link was read in `openmeter.miloapis.com/documentUriFetchedAt`. Each Stripe
+invoice that has one of these `Invoice`s gets its name and account in its
+`milo_invoice` and `milo_billing_account` metadata.
+
+What happens to them goes on the organization's activity timeline, as for
+[billing's invoices](#billings-invoices): `InvoiceIssued`,
+`InvoicePaymentSucceeded`, `InvoicePaymentFailed`,
+`InvoicePaymentActionRequired`, `InvoicePartiallyPaid`, `InvoicePastDue`,
+`InvoiceVoided`, `InvoiceMarkedUncollectible` and `InvoiceDueDateChanged`,
+and `InvoiceCurrencyMismatch` for staff only. The number of Stripe's
+attempts to collect an invoice already covered is kept in the `Invoice`'s
+`openmeter.miloapis.com/paymentAttemptsReported` annotation.
+
+Each write to an `Invoice` is made only if it hasn't changed since it was
+read, so an event is never recorded from an old copy.
+
+openmeter-provider did all this until it stopped invoicing, and the two can
+run at once while it's rolled out. For invoices made in Stripe they write the
+same names, annotations and values from the same Stripe invoice, so they
+don't undo each other. The one thing that can happen twice is a timeline
+entry, if both see the same change before either has written it. For
+OpenMeter's invoices they don't agree: openmeter-provider takes the phase
+from OpenMeter and this controller from Stripe, so, say, after staff move a
+due date in Stripe, each would put back its own phase every pass and record
+the change again. So those are left to openmeter-provider until
+`--keep-openmeter-invoices` is set, which is for once openmeter-provider no
+longer keeps them.
 
 ### Invoice draft previews
 
@@ -833,7 +926,10 @@ state. `invoice.payment_succeeded`, `invoice.updated` and `invoice.sent` do
 the same. A part payment leaves the invoice open, so `invoice.paid` doesn't
 say it: `invoice.updated` does, when the invoice's amount paid changes.
 Events for invoices without our metadata (staff-created ones) and
-for preview drafts are ignored. The invoice controller also refreshes state
+for preview drafts touch no `StripeInvoice`. Every `invoice.*` event above
+except a preview draft's also stamps the customer's `StripeCustomer` with
+`stripe.billing.miloapis.com/invoices-refresh`, so the [Stripe-made invoice
+controller](#invoices-made-in-stripe) reads its invoices again. The invoice controller also refreshes state
 every six hours, so a missed event only delays a status. The webhook
 endpoint has to be subscribed to these events in each Stripe account.
 

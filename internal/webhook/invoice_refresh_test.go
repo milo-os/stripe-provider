@@ -56,3 +56,41 @@ func TestInvoiceEvents_RefreshTheStripeInvoiceThatWroteIt(t *testing.T) {
 		t.Errorf("refresh annotation = %q after events for other invoices, want it untouched", got)
 	}
 }
+
+func TestInvoiceEvents_RefreshTheCustomersInvoices(t *testing.T) {
+	sc := &stripev1alpha1.StripeCustomer{
+		ObjectMeta: metav1.ObjectMeta{Name: "acme", Namespace: "organization-acme"},
+		Status:     stripev1alpha1.StripeCustomerStatus{StripeCustomerID: "cus_other"},
+	}
+	someoneElse := &stripev1alpha1.StripeCustomer{
+		ObjectMeta: metav1.ObjectMeta{Name: "globex", Namespace: "organization-globex"},
+		Status:     stripev1alpha1.StripeCustomerStatus{StripeCustomerID: "cus_globex"},
+	}
+	wh, c := newTestWebhook(t, nil, sc, someoneElse)
+	refreshed := func(obj *stripev1alpha1.StripeCustomer) string {
+		var got stripev1alpha1.StripeCustomer
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(obj), &got); err != nil {
+			t.Fatalf("getting StripeCustomer: %v", err)
+		}
+		return got.Annotations[controller.StripeCustomerInvoicesRefreshAnnotation]
+	}
+
+	// An invoice staff made in Stripe for the customer.
+	if code := deliver(t, wh, invoiceEventBody("evt_staff", "invoice.paid", `{}`)); code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	if got := refreshed(sc); got != "evt_staff" {
+		t.Errorf("refresh annotation = %q, want the event's id", got)
+	}
+	if got := refreshed(someoneElse); got != "" {
+		t.Errorf("another customer's refresh annotation = %q, want none", got)
+	}
+
+	// A preview draft is never anyone's invoice.
+	if code := deliver(t, wh, invoiceEventBody("evt_preview", "invoice.updated", `{"datum_purpose":"PreviewDraft"}`)); code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	if got := refreshed(sc); got != "evt_staff" {
+		t.Errorf("refresh annotation = %q after a preview draft's event, want it untouched", got)
+	}
+}

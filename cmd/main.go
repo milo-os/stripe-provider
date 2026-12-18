@@ -51,6 +51,7 @@ func main() {
 		providerConfigName string
 		webhookPort        int
 		webhookCertDir     string
+		keepOpenMeterInv   bool
 	)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "Prometheus metrics address.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Health/readiness probe address.")
@@ -60,6 +61,8 @@ func main() {
 	flag.StringVar(&providerConfigName, "provider-config", "default", "Name of the cluster-scoped StripeProviderConfig the controllers + webhook use.")
 	flag.IntVar(&webhookPort, "webhook-port", 9443, "Port for the controller-runtime webhook server (hosts the Stripe webhook receiver).")
 	flag.StringVar(&webhookCertDir, "webhook-cert-dir", "", "Directory holding the webhook TLS cert + key (tls.crt / tls.key). When empty, controller-runtime falls back to the default /tmp/k8s-webhook-server/serving-certs.")
+
+	flag.BoolVar(&keepOpenMeterInv, "keep-openmeter-invoices", false, "Keep the Invoices openmeter-provider made for OpenMeter's invoices in step with Stripe. Turn on once openmeter-provider no longer keeps them: run together, the two would undo each other's writes.")
 
 	zapOpts := zap.Options{Development: true}
 	zapOpts.BindFlags(flag.CommandLine)
@@ -141,6 +144,12 @@ func main() {
 	// StripeInvoice each.
 	if err = (&controller.BillingInvoiceReconciler{ProviderConfigName: providerConfigName}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "name", "BillingInvoice")
+		os.Exit(1)
+	}
+	// The invoices made in Stripe rather than by billing, such as those
+	// staff create there, kept in step with an Invoice each.
+	if err = (&controller.StripeMadeInvoiceReconciler{ProviderConfigName: providerConfigName, KeepOpenMeterInvoices: keepOpenMeterInv}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "name", "StripeMadeInvoice")
 		os.Exit(1)
 	}
 	// What the separate invoices staff are preparing would come to, with
